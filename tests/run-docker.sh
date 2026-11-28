@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run a Linux binary in a Docker (OrbStack) container: the one place the test runner
-# (TOY_TEST_RUNNER=docker:<platform>) and scripts start one.
+# (TOY_TEST_RUNNER=docker:<platform>) and scripts start one. The runner's own tests of
+# this script run only with TOY_TEST_DOCKER=1 (`mise run test:docker`).
 #
 # usage: tests/run-docker.sh <platform> [-C <dir>] [-s <KiB>] [-e NAME=VALUE]... [-m <dir>]... [-n <name>] [-S <file>] [--] <binary> [args...]
 #   platform  linux/arm64 or linux/amd64

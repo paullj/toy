@@ -84,6 +84,12 @@ run = "bash bench/peers/run.sh"
 description = "Run the corpus with a collection before every allocation"
 run = "zig build test-bin && TOY_GC_STRESS=1 ./zig-out/bin/toy-corpus-test"
 
+# The docker runner's own tests, which are opt-in (TOY_TEST_DOCKER=1): a Mac with
+# OrbStack runs Linux binaries through it, while CI tests Linux on Linux runners.
+[tasks."test:docker"]
+description = "Run the docker runner's tests (TOY_TEST_DOCKER=1); needs a docker daemon"
+run = "TOY_TEST_DOCKER=1 zig build test -Dtest-filter='runner: ' --summary all"
+
 # Run a Linux binary in a Docker (OrbStack) container, as the tests do under
 # TOY_TEST_RUNNER=docker:<platform>: `mise run run:docker linux/arm64 ./prog arg`.
 # Options before the binary: -C <dir> (working directory), -s <KiB> (stack limit),
