@@ -986,19 +986,11 @@ fn emitExecutable(
     // The interpreter ran every stage clean: `lowered` is `.ok` with no EFFECTIVE error.
     const lp = &lowered.?.ok;
 
-    // A target whose libraries toy cannot read yet has no resolver; until it has one, it
-    // builds only programs that name no library, which bind every import to the system's.
-    var libs: ?toyc.Libraries.Result = if (toyc.LibResolver.of(target)) |r| try toyc.Libraries.collect(gpa, io, &graph.?, link, r) else null;
-    defer if (libs) |*l| l.deinit();
-    if (libs) |*l| {
-        if (try reportLibraryUsage(usage, l)) |code| return code;
-        if (try reportLinkDiags(gpa, out, level, &graph.?, l, l.diags, sev)) |code| return code;
-        if (try reportLinkDiags(gpa, out, level, &graph.?, l, try l.unexportedCalls(io, &graph.?, &tc.?), sev)) |code| return code;
-    } else if (toyc.Libraries.namesLibraries(&graph.?, link)) {
-        try usage.w.print("error: a program that names a library cannot be built for {s} yet: toy cannot read its shared libraries\n", .{target.name()});
-        try usage.w.flush();
-        return 1;
-    }
+    var libs = try toyc.Libraries.collect(gpa, io, &graph.?, link, toyc.LibResolver.of(target));
+    defer libs.deinit();
+    if (try reportLibraryUsage(usage, &libs)) |code| return code;
+    if (try reportLinkDiags(gpa, out, level, &graph.?, &libs, libs.diags, sev)) |code| return code;
+    if (try reportLinkDiags(gpa, out, level, &graph.?, &libs, try libs.unexportedCalls(io, &graph.?, &tc.?), sev)) |code| return code;
 
     // Render any surviving warnings + a summary, then build the binary. No warning
     // survives to here under `deny_warnings` (it would have promoted to an error and
@@ -1053,7 +1045,7 @@ fn emitExecutable(
         lp.entry_off,
         lp.cstrings,
         lp.data_relocs,
-        if (libs) |l| l.linking else .{},
+        libs.linking,
         lp.debug,
     );
     defer gpa.free(image);
@@ -1236,6 +1228,14 @@ fn emitIr(
 /// `permissions` is subject to the process umask, so we also `setPermissions`
 /// explicitly afterwards to guarantee the executable bits land.
 fn writeExecutable(io: Io, path: []const u8, image: []const u8) !void {
+    // A path ending in a separator names no file, and Linux and macOS fail to open one
+    // with different errors, so the error comes from what the path names without it.
+    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) {
+        const named = std.mem.trimEnd(u8, path, std.fs.path.sep_str);
+        if (named.len == 0) return error.IsDir;
+        const st = try Io.Dir.cwd().statFile(io, named, .{});
+        return if (st.kind == .directory) error.IsDir else error.NotDir;
+    }
     const exec_perms: Io.File.Permissions = .fromMode(0o755);
     var file = try Io.Dir.cwd().createFile(io, path, .{ .permissions = exec_perms });
     defer file.close(io);
@@ -1291,8 +1291,16 @@ fn reportLinkDiags(gpa: std.mem.Allocator, out: *Io.Writer, level: Style.ColorLe
     return 1;
 }
 
+/// The `-l` usage errors, or the notes on libraries whose symbols go unchecked.
 fn reportLibraryUsage(usage: Usage, libs: *const toyc.Libraries.Result) !?u8 {
-    if (libs.cli_errors.len == 0) return null;
+    if (libs.cli_errors.len == 0) {
+        for (libs.unchecked) |n| {
+            try DiagRender.sty_note.styled(usage.w, usage.level, "note");
+            try usage.w.print(": {s}\n", .{n});
+        }
+        try usage.w.flush();
+        return null;
+    }
     for (libs.cli_errors) |e| {
         try sty_err.styled(usage.w, usage.level, "error");
         try usage.w.print("[{s}]: {s}\n", .{ codes.str(e.code).?, e.message });
@@ -1436,22 +1444,16 @@ fn runCheck(
             return 2;
         };
     }
-    // A target whose libraries toy cannot read yet has no resolver; until it has one,
-    // those checks wait for the build.
-    var libs: ?toyc.Libraries.Result = if (toyc.LibResolver.of(target)) |r| toyc.Libraries.collect(gpa, cio, graph, link, r) catch |e| {
+    var libs = toyc.Libraries.collect(gpa, cio, graph, link, toyc.LibResolver.of(target)) catch |e| {
         try argLine(usage, @errorName(e));
         return 2;
-    } else null;
-    defer if (libs) |*l| l.deinit();
-    if (libs) |*l| if (try reportLibraryUsage(usage, l)) |code| return code;
-    if (libs == null and toyc.Libraries.namesLibraries(graph, link)) {
-        try usage.w.print("note: library and extern symbol checks are skipped for {s}: toy cannot read its shared libraries yet\n", .{target.name()});
-        try usage.w.flush();
-    }
-    const lib_diags: []const toyc.DiagnosticSink.Diagnostic = if (libs) |l| l.diags else &.{};
+    };
+    defer libs.deinit();
+    if (try reportLibraryUsage(usage, &libs)) |code| return code;
+    const lib_diags: []const toyc.DiagnosticSink.Diagnostic = libs.diags;
     // Which externs the program calls is known only once its `when`s have folded clean.
     const unexported: []const toyc.DiagnosticSink.Diagnostic = if (tc) |*t|
-        (if (libs != null and Check.tallyGraph(t.diags, sev).errors == 0) try libs.?.unexportedCalls(cio, graph, t) else &.{})
+        (if (Check.tallyGraph(t.diags, sev).errors == 0) try libs.unexportedCalls(cio, graph, t) else &.{})
     else
         &.{};
     ns_typecheck = lapNs(cio, timings, &last_ns);
@@ -1463,7 +1465,7 @@ fn runCheck(
     @memcpy(type_diags[0..checked.len], checked);
     @memcpy(type_diags[checked.len..][0..lib_diags.len], lib_diags);
     @memcpy(type_diags[checked.len + lib_diags.len ..], unexported);
-    const lib_notes: DiagRender.Notes = if (libs) |*l| l.notes() else .{};
+    const lib_notes: DiagRender.Notes = libs.notes();
 
     // SINGLE-MODULE (no imports discovered): render against the entry's ON-DISK `file`,
     // not its module `path` (a bare stem like `fix_bad` vs `/tmp/fix_bad.toy`), so the

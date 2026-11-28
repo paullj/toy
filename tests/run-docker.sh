@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Run a Linux binary in a Docker (OrbStack) container: the one place the test runner
-# (TOY_TEST_RUNNER=docker:<platform>) and scripts start one.
+# (TOY_TEST_RUNNER=docker:<platform>) and scripts start one. The runner's own tests of
+# this script run only with TOY_TEST_DOCKER=1 (`mise run test:docker`).
 #
-# usage: tests/run-docker.sh <platform> [-C <dir>] [-s <KiB>] [-e NAME=VALUE]... [-n <name>] [-S <file>] [--] <binary> [args...]
+# usage: tests/run-docker.sh <platform> [-C <dir>] [-s <KiB>] [-e NAME=VALUE]... [-m <dir>]... [-n <name>] [-S <file>] [--] <binary> [args...]
 #   platform  linux/arm64 or linux/amd64
 #   -C dir    the working directory (default: the binary's folder)
 #   -s KiB    the stack limit
 #   -e        a variable of the program's environment
+#   -m dir    another folder to mount at its host path, such as one the binary's run path
+#             names for its shared libraries
 #   -n name   the container's name, so a caller that gives up on the run can `docker kill` it
 #   -S file   where to write how the program ended: 'exit N' or 'signal N'. Nothing is
 #             written when the program never ran (docker or the exec failed).
@@ -15,17 +18,19 @@
 # can exit with any of those codes too, so a caller that must tell them apart reads -S.
 set -euo pipefail
 
-usage() { echo "usage: $0 <platform> [-C <dir>] [-s <KiB>] [-e NAME=VALUE]... [-n <name>] [-S <file>] [--] <binary> [args...]" >&2; exit 125; }
+usage() { echo "usage: $0 <platform> [-C <dir>] [-s <KiB>] [-e NAME=VALUE]... [-m <dir>]... [-n <name>] [-S <file>] [--] <binary> [args...]" >&2; exit 125; }
 [ $# -ge 2 ] || usage
 platform=$1; shift
 cwd=""
 status=""
+extra=()
 opts=()
 while [ $# -gt 0 ]; do
   case $1 in
     -C) [ $# -ge 2 ] || usage; cwd=$2; shift 2 ;;
     -s) [ $# -ge 2 ] || usage; opts+=(--ulimit "stack=$(($2 * 1024))"); shift 2 ;;
     -e) [ $# -ge 2 ] || usage; opts+=(-e "$2"); shift 2 ;;
+    -m) [ $# -ge 2 ] || usage; extra+=("$2"); shift 2 ;;
     -n) [ $# -ge 2 ] || usage; opts+=(--name "$2"); shift 2 ;;
     -S) [ $# -ge 2 ] || usage; status=$2; shift 2 ;;
     --) shift; break ;;
@@ -50,9 +55,10 @@ else
 fi
 rm -f "$status"
 # Only these folders are mounted, each at its host path: the binary's, the working
-# directory and the status file's. A path argument elsewhere does not resolve.
+# directory, the status file's and each -m. A path argument elsewhere does not resolve.
+for i in "${!extra[@]}"; do extra[$i]=$(canon "${extra[$i]}"); done
 mounted=()
-for d in "$dir" "$cwd" "$(dirname "$status")"; do
+for d in "$dir" "$cwd" "$(dirname "$status")" ${extra[@]+"${extra[@]}"}; do
   case " ${mounted[*]-} " in *" $d "*) ;; *) mounted+=("$d"); opts+=(-v "$d:$d") ;; esac
 done
 

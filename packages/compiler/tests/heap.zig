@@ -1070,7 +1070,9 @@ test "gc: the page map resolves 48-bit addresses and spans align on 4 KiB-page m
     // macOS maps nothing above 2^47 and nothing off a 16 KiB boundary, so the map is fed
     // Linux arm64 addresses it never reads through, and `trim_spans` and `align_spans` a
     // 4 KiB-offset mapping. macOS cannot unmap at a 4 KiB offset, so only the unmapped
-    // tails are checked; msync fails on any page that is not mapped.
+    // tails are checked; msync fails on any page that is not mapped. `align_spans` unmaps
+    // the whole mapping it is handed, so the test maps a span more than it hands over:
+    // otherwise its last 4 KiB is the next mapping's, which Linux often places there.
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -1101,7 +1103,7 @@ test "gc: the page map resolves 48-bit addresses and spans align on 4 KiB-page m
         \\    if gc.trim_spans(at + span, span) != at + span { return 11 }
         \\    if !mapped(at + span, span) { return 12 }
         \\    if mapped(at + 2 * span, span) { return 13 }
-        \\    fresh := gc.map_spans(2 * span)
+        \\    fresh := gc.map_spans(3 * span)
         \\    moved := gc.align_spans(fresh + 4096, 2 * span)
         \\    if moved % span != 0 { return 14 }
         \\    if !mapped(moved, 2 * span) { return 15 }

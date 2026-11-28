@@ -35,7 +35,13 @@ pub const resolver: LibResolver.Resolver = .{
     .find = find,
     .isPath = isPath,
     .has = has,
+    .systemOnDisk = systemOnDisk,
 };
+
+/// libSystem lives in the dyld shared cache, which only a macOS host can ask.
+fn systemOnDisk(_: std.mem.Allocator, _: Io, _: *Cache) LibResolver.FindError!bool {
+    return builtin.os.tag == .macos;
+}
 
 fn has(arena: std.mem.Allocator, io: Io, cache: *Cache, exports: LibResolver.Exports, sym: []const u8) LibResolver.FindError!bool {
     const e: *const Exports = @ptrCast(@alignCast(exports));
@@ -48,15 +54,11 @@ pub const default_dirs = [_][]const u8{ "/usr/local/lib", "/usr/lib" };
 
 const libsystem_path = "/usr/lib/libSystem.B.dylib";
 
-/// Names whose library is libSystem itself: libc, libm, libpthread and libdl are
-/// part of it, so naming one adds no load command.
-const libsystem_names = [_][]const u8{ "System", "c", "m", "pthread", "dl" };
+/// Names whose library is libSystem itself, so naming one adds no load command.
+const libsystem_names = [_][]const u8{"System"} ++ LibResolver.system_aliases;
 
-/// True for a name that is a static archive or an object file, which cannot be
-/// loaded at run time.
-pub fn isStatic(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".a") or std.mem.endsWith(u8, name, ".o");
-}
+const isStatic = LibResolver.isStatic;
+const exists = LibResolver.exists;
 
 /// True when `name` is a path to use as given rather than a library to search for.
 pub fn isPath(name: []const u8) bool {
@@ -101,11 +103,6 @@ fn exportsIn(arena: std.mem.Allocator, e: Exports) !*const Exports {
     const p = try arena.create(Exports);
     p.* = e;
     return p;
-}
-
-fn exists(io: Io, path: []const u8) bool {
-    Io.Dir.cwd().access(io, path, .{}) catch return false;
-    return true;
 }
 
 /// Read the library at `path` and choose the install name the binary records.

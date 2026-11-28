@@ -1,0 +1,24 @@
+# target: aarch64-linux
+# A cross build has none of the target's libraries on disk (#60 T14). A library named by
+# the file the loader looks for, or by a path to one, is taken as given and its C symbols
+# go unchecked; a plain name must be found, since only its file says which version the
+# binary loads.
+extern "toy-no-such-lib" {  #~ ERROR [R0016] library 'toy-no-such-lib' not found in /usr/local/lib, /usr/lib/aarch64-linux-gnu, /lib/aarch64-linux-gnu, /usr/lib64, /lib64, /usr/lib or /lib
+    fn nope_one() -> int
+}
+
+extern "libtoy-nope.so.1" {
+    fn exact_one() -> int
+}
+
+extern "/opt/toy-nope/libtoy-path.so" {
+    fn path_one() -> int
+}
+
+extern "libvendor.a" {  #~ ERROR [R0015] library 'libvendor.a' is a static library; toy links only shared libraries
+    fn vendor_init()
+}
+
+fn main() -> int {
+    unsafe { exact_one() + path_one() }
+}

@@ -1,3 +1,4 @@
+# host: macos
 # A C symbol comes from one library. A block that binds one the toy runtime or a bundled
 # module imports from the system C library is the conflict, reported at the block's extern.
 import std/io

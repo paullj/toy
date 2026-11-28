@@ -8,7 +8,15 @@ const Io = std.Io;
 const harness = @import("harness.zig");
 const ObjRead = @import("toy_compiler").ObjRead;
 
-const test_lib_dir: []const u8 = @import("test_options").test_lib_dir;
+/// The folder of the C libraries built for the test target.
+fn libDir() ![]const u8 {
+    return (try harness.config()).libDir();
+}
+
+/// The test target's object format: what its binaries name their imports and libraries.
+fn format() !@import("toy_compiler").Target.ObjectFormat {
+    return (try harness.config()).target.objectFormat();
+}
 
 const calls_src =
     \\import std/io
@@ -47,7 +55,7 @@ test "user dylibs: int, float and rawptr calls run at -O0 and -O1" {
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
-    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-levels", calls_src, &.{ "-L", test_lib_dir }, "ok\n");
+    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-levels", calls_src, &.{ "-L", try libDir() }, "ok\n");
 }
 
 const cstr_src =
@@ -87,7 +95,7 @@ test "user dylibs: cstr params and returns run at -O0 and -O1" {
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
-    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-cstr", cstr_src, &.{ "-L", test_lib_dir }, "hello from C\n");
+    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-cstr", cstr_src, &.{ "-L", try libDir() }, "hello from C\n");
 }
 
 const structs_src =
@@ -135,7 +143,7 @@ test "user dylibs: float32 and extern structs by value and by pointer run at -O0
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
-    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-structs", structs_src, &.{ "-L", test_lib_dir }, "name\n");
+    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-structs", structs_src, &.{ "-L", try libDir() }, "name\n");
 }
 
 const callbacks_src =
@@ -210,7 +218,7 @@ test "user dylibs: capture-free toy fns as C callbacks run at -O0 and -O1" {
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
-    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-callbacks", callbacks_src, &.{ "-L", test_lib_dir }, "ok\n");
+    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-callbacks", callbacks_src, &.{ "-L", try libDir() }, "ok\n");
 }
 
 test "a wild pointer in C still dies of SIGSEGV, not as a stack overflow, at -O0 and -O1" {
@@ -291,7 +299,7 @@ test "user dylibs: C varargs (ints, floats, cstr; a struct and stack args before
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
-    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-varargs", varargs_src, &.{ "-L", test_lib_dir }, "k=-12/0.12\n");
+    try harness.expectStdoutAtBothLevelsWith(gpa, io, ".toy-test-ffi-varargs", varargs_src, &.{ "-L", try libDir() }, "k=-12/0.12\n");
 }
 
 test "user dylibs: a -j1 build equals a -j8 build at -O0 and -O1" {
@@ -299,14 +307,14 @@ test "user dylibs: a -j1 build equals a -j8 build at -O0 and -O1" {
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-j0", calls_src, &.{ "-O0", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-j1", calls_src, &.{ "-O1", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-sj0", structs_src, &.{ "-O0", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-sj1", structs_src, &.{ "-O1", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-cj0", callbacks_src, &.{ "-O0", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-cj1", callbacks_src, &.{ "-O1", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-vj0", varargs_src, &.{ "-O0", "-L", test_lib_dir }, 0);
-    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-vj1", varargs_src, &.{ "-O1", "-L", test_lib_dir }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-j0", calls_src, &.{ "-O0", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-j1", calls_src, &.{ "-O1", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-sj0", structs_src, &.{ "-O0", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-sj1", structs_src, &.{ "-O1", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-cj0", callbacks_src, &.{ "-O0", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-cj1", callbacks_src, &.{ "-O1", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-vj0", varargs_src, &.{ "-O0", "-L", try libDir() }, 0);
+    try harness.expectDeterministicBuild(gpa, io, ".toy-test-ffi-vj1", varargs_src, &.{ "-O1", "-L", try libDir() }, 0);
 }
 
 /// Run the built `toy` with `args` in `cwd_abs`, capturing its output (caller frees).
@@ -342,34 +350,107 @@ fn project(gpa: std.mem.Allocator, io: Io, root: []const u8, files: []const [2][
 
 const add_src = "extern \"toyffi\" { fn toyffi_add(a: int, b: int) -> int }\nfn main() -> int { unsafe { toyffi_add(40, 2) } }\n";
 
+/// What the library errors say for the test target, whose system libraries the build reads.
+const TargetLibs = struct {
+    bad_file: []const u8,
+    not_found: []const u8,
+    not_found_note: []const u8,
+    format_error: []const u8,
+};
+
+fn targetLibs() !TargetLibs {
+    const t = (try harness.config()).target;
+    return switch (t.os) {
+        .macos => .{
+            .bad_file = "vendor/libbad.dylib",
+            .not_found = "/usr/local/lib, /usr/lib or the system library cache",
+            .not_found_note = "on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache",
+            .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.dylib': it is not a Mach-O file",
+        },
+        .linux => switch (t.arch) {
+            inline else => |a| comptime blk: {
+                const multiarch = @tagName(a) ++ "-linux-gnu";
+                break :blk .{
+                    .bad_file = "vendor/libbad.so",
+                    .not_found = "/usr/local/lib, /usr/lib/" ++ multiarch ++ ", /lib/" ++ multiarch ++ ", /usr/lib64, /lib64, /usr/lib or /lib",
+                    .not_found_note = "on Linux toy looked for libtoy-no-such-lib.so; a library that is not on this machine is named by the file the loader looks for, such as libtoy-no-such-lib.so.1",
+                    .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.so': it is not an ELF file",
+                };
+            },
+        },
+    };
+}
+
 test "library errors: a bad -l is a coded usage error, a bad extern library a diagnostic at its block" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessHostRun(io);
+    const h = try targetLibs();
     const root = ".toy-test-ffi-errors";
     defer Io.Dir.cwd().deleteTree(io, root) catch {};
     const w = try project(gpa, io, root, &.{
         .{ "main.toy", add_src },
         .{ "missing.toy", "extern \"toy-no-such-lib\" { fn f() -> int }\nfn main() -> int { unsafe { f() } }\n" },
-        .{ "vendor/libbad.dylib", "not a library\n" },
+        .{ h.bad_file, "not a library\n" },
         .{ "vendor/libarc.a", "!<arch>\n" },
     });
     defer gpa.free(w);
 
+    const usage_not_found = try std.fmt.allocPrint(gpa, "{s} (-l toy-no-such-lib)\nnote: {s}\n", .{ h.not_found, h.not_found_note });
+    defer gpa.free(usage_not_found);
+    const block_note = try std.fmt.allocPrint(gpa, "\n  = note: {s}\n1 error(s)", .{h.not_found_note});
+    defer gpa.free(block_note);
+    const ndjson_note = try std.fmt.allocPrint(gpa, "\"notes\":[\"{s}\"]}}", .{h.not_found_note});
+    defer gpa.free(ndjson_note);
     inline for (.{ "build", "check" }) |verb| {
-        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", test_lib_dir, "-l", "toy-no-such-lib" }, 2, .err, &.{ "error[R0016]: library 'toy-no-such-lib' not found in ", "/usr/local/lib, /usr/lib or the system library cache (-l toy-no-such-lib)\nnote: on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache\n" });
-        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", test_lib_dir, "-lfoo.a" }, 2, .err, &.{"error[R0015]: library 'foo.a' is a static library; toy links only shared libraries (-l foo.a)"});
-        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", test_lib_dir, "-L", "vendor", "-l", "arc" }, 2, .err, &.{"error[R0015]: library 'arc' is only a static library ('vendor/libarc.a'); toy links only shared libraries"});
-        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", test_lib_dir, "-L", "vendor", "-l", "bad" }, 2, .err, &.{"error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.dylib': it is not a Mach-O file"});
+        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-l", "toy-no-such-lib" }, 2, .err, &.{ "error[R0016]: library 'toy-no-such-lib' not found in ", usage_not_found });
+        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-lfoo.a" }, 2, .err, &.{"error[R0015]: library 'foo.a' is a static library; toy links only shared libraries (-l foo.a)"});
+        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-L", "vendor", "-l", "arc" }, 2, .err, &.{"error[R0015]: library 'arc' is only a static library ('vendor/libarc.a'); toy links only shared libraries"});
+        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-L", "vendor", "-l", "bad" }, 2, .err, &.{h.format_error});
         try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", "no-such-dir" }, 2, .err, &.{"invalid value 'no-such-dir' for -L (a directory)"});
-        try expectToy(gpa, io, w, &.{ verb, "missing.toy" }, 1, .out, &.{ "error[R0016]: library 'toy-no-such-lib' not found", "missing.toy:1:8", "\n  = note: on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache\n1 error(s)" });
+        try expectToy(gpa, io, w, &.{ verb, "missing.toy" }, 1, .out, &.{ "error[R0016]: library 'toy-no-such-lib' not found", "missing.toy:1:8", block_note });
         try expectToy(gpa, io, w, &.{ verb, "main.toy" }, 1, .out, &.{"error[R0016]: library 'toyffi' not found"});
     }
-    try expectToy(gpa, io, w, &.{ "check", "--format", "ndjson", "missing.toy" }, 1, .out, &.{"\"notes\":[\"on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache\"]}"});
-    try expectToy(gpa, io, w, &.{ "check", "main.toy", "-L", test_lib_dir, "-l", "toyffi2" }, 0, .out, &.{});
-    try expectToy(gpa, io, w, &.{ "run", "main.toy", "-L", test_lib_dir, "-o", "p0" }, 42, .out, &.{"p0 exited with code 42"});
+    try expectToy(gpa, io, w, &.{ "check", "--format", "ndjson", "missing.toy" }, 1, .out, &.{ndjson_note});
+    try expectToy(gpa, io, w, &.{ "check", "main.toy", "-L", try libDir(), "-l", "toyffi2" }, 0, .out, &.{});
+    try expectToy(gpa, io, w, &.{ "run", "main.toy", "-L", try libDir(), "-o", "p0" }, 42, .out, &.{"p0 exited with code 42"});
+}
+
+test "library names on a Linux cross build: a library on disk is read, a runtime name or .so path is taken unread, a plain name must be found" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try harness.requireToy(io);
+    const root = ".toy-test-ffi-cross-names";
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    const w = try project(gpa, io, root, &.{
+        .{ "main.toy", add_src },
+        .{ "exact.toy", "extern \"libtoy-nope.so.1\" { fn f() -> int }\nfn main() -> int { unsafe { f() } }\n" },
+        .{ "path.toy", "extern \"/opt/toy-nope/libq.so.2\" { fn q() -> int }\nfn main() -> int { unsafe { q() } }\n" },
+        .{ "nope.toy", "extern \"toyffi\" { fn toyffi_nope() -> int }\nfn main() -> int { unsafe { toyffi_nope() } }\n" },
+    });
+    defer gpa.free(w);
+    const linux: harness.runner.Config = .{ .target = .aarch64_linux, .runner = .native, .explicit_target = true };
+    const t = "--target=aarch64-linux";
+    const unread = "note: library 'libtoy-nope.so.1' is not on this machine, so toy does not check that it exports the C symbols the program calls\n";
+
+    try expectToy(gpa, io, w, &.{ "check", t, "main.toy", "-L", linux.libDir() }, 0, .out, &.{});
+    try expectToy(gpa, io, w, &.{ "check", t, "nope.toy", "-L", linux.libDir() }, 1, .out, &.{"error[R0019]: C symbol 'toyffi_nope' is not exported by library 'toyffi'"});
+    try expectToy(gpa, io, w, &.{ "check", t, "main.toy", "-L", linux.libDir(), "-l", "toy-no-such-lib" }, 2, .err, &.{ "error[R0016]: library 'toy-no-such-lib' not found in ", "/usr/local/lib, /usr/lib/aarch64-linux-gnu, /lib/aarch64-linux-gnu, /usr/lib64, /lib64, /usr/lib or /lib (-l toy-no-such-lib)\nnote: on Linux toy looked for libtoy-no-such-lib.so; a library that is not on this machine is named by the file the loader looks for, such as libtoy-no-such-lib.so.1\n" });
+    try expectToy(gpa, io, w, &.{ "check", t, "main.toy", "-L", linux.libDir(), "-l", "libtoy-nope.so.1" }, 0, .err, &.{unread});
+    try expectToy(gpa, io, w, &.{ "check", t, "exact.toy" }, 0, .err, &.{unread});
+    try expectToy(gpa, io, w, &.{ "build", t, "exact.toy", "-o", "x" }, 0, .err, &.{unread});
+    try expectToy(gpa, io, w, &.{ "build", t, "path.toy", "-o", "p" }, 0, .err, &.{"note: library '/opt/toy-nope/libq.so.2' is not on this machine"});
+    try expectToy(gpa, io, w, &.{ "build", t, "main.toy", "-L", linux.libDir(), "-o", "m" }, 0, .out, &.{});
+    for ([_][2][]const u8{ .{ "x", "libtoy-nope.so.1" }, .{ "p", "/opt/toy-nope/libq.so.2" }, .{ "m", "libtoyffi.so" } }) |c| {
+        var bytes: []u8 = &.{};
+        defer gpa.free(bytes);
+        const lib = (try loadCommand(gpa, io, w, c[0], c[1], &bytes)) orelse return error.TestExpectedLibrary;
+        try std.testing.expectEqualStrings(c[1], lib.name);
+    }
 }
 
 test "only the externs lowered code calls are imported, and only those are checked, at every opt level" {
@@ -378,6 +459,7 @@ test "only the externs lowered code calls are imported, and only those are check
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
+    try skipUnlessHostTarget(io);
     const root = ".toy-test-ffi-reachable";
     defer Io.Dir.cwd().deleteTree(io, root) catch {};
     const src =
@@ -417,8 +499,8 @@ test "only the externs lowered code calls are imported, and only those are check
     const w = try project(gpa, io, root, &.{ .{ "untaken.toy", src }, .{ "taken.toy", taken }, .{ "plain.toy", plain } });
     defer gpa.free(w);
 
-    try expectToy(gpa, io, w, &.{ "check", "untaken.toy", "-L", test_lib_dir }, 0, .out, &.{});
-    try expectToy(gpa, io, w, &.{ "check", "taken.toy", "-L", test_lib_dir }, 1, .out, &.{
+    try expectToy(gpa, io, w, &.{ "check", "untaken.toy", "-L", try libDir() }, 0, .out, &.{});
+    try expectToy(gpa, io, w, &.{ "check", "taken.toy", "-L", try libDir() }, 1, .out, &.{
         "error[R0019]: C symbol 'toy_no_such_symbol' is not exported by the system C library; a bare 'extern fn' binds to the system C library",
         "error[R0019]: C symbol 'toyffi_nope' is not exported by library 'toyffi'",
     });
@@ -426,21 +508,21 @@ test "only the externs lowered code calls are imported, and only those are check
         try expectToy(gpa, io, w, &.{ "build", "plain.toy", opt, "-o", "p" }, 1, .out, &.{"error[R0019]: C symbol 'toy_no_such_symbol'"});
     }
     try expectToy(gpa, io, w, &.{ "check", "plain.toy" }, 1, .out, &.{"error[R0019]: C symbol 'toy_no_such_symbol'"});
-    try harness.buildIn(gpa, io, w, &.{ "build", "untaken.toy", "-L", test_lib_dir, "-o", "u" });
+    try harness.buildIn(gpa, io, w, &.{ "build", "untaken.toy", "-L", try libDir(), "-o", "u" });
     try std.testing.expectEqual(@as(u8, 10), try harness.runExitIn(gpa, io, w, "u"));
     const image = try readIn(gpa, io, w, "u");
     defer gpa.free(image);
-    for ([_][]const u8{ "_labs\x00", "_toyffi_add\x00" }) |sym| try std.testing.expect(std.mem.indexOf(u8, image, sym) != null);
-    for ([_][]const u8{ "_toy_no_such_symbol", "_toy_never_called", "_toyffi_nope" }) |sym| try std.testing.expect(std.mem.indexOf(u8, image, sym) == null);
+    for ([_][]const u8{ "labs", "toyffi_add" }) |sym| try std.testing.expect(try namesSymbol(image, sym));
+    for ([_][]const u8{ "toy_no_such_symbol", "toy_never_called", "toyffi_nope" }) |sym| try std.testing.expect(!try namesSymbol(image, sym));
 
-    try expectToy(gpa, io, w, &.{ "build", "taken.toy", "-L", test_lib_dir, "-o", "t" }, 1, .out, &.{
+    try expectToy(gpa, io, w, &.{ "build", "taken.toy", "-L", try libDir(), "-o", "t" }, 1, .out, &.{
         "error[R0019]: C symbol 'toy_no_such_symbol' is not exported by the system C library; a bare 'extern fn' binds to the system C library",
         "error[R0019]: C symbol 'toyffi_nope' is not exported by library 'toyffi'",
         "taken.toy:2:11",
     });
 }
 
-test "core reads errno through when target.os: a macOS binary imports only __error" {
+test "core reads errno through when target.os: a binary imports only its OS's errno accessor" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -465,8 +547,9 @@ test "core reads errno through when target.os: a macOS binary imports only __err
     try std.testing.expectEqual(@as(u8, 7), try harness.runExitIn(gpa, io, w, "e"));
     const image = try readIn(gpa, io, w, "e");
     defer gpa.free(image);
-    try std.testing.expect(std.mem.indexOf(u8, image, "___error\x00") != null);
-    try std.testing.expect(std.mem.indexOf(u8, image, "__errno_location") == null);
+    const macos = try format() == .macho;
+    try std.testing.expectEqual(macos, try namesSymbol(image, "__error"));
+    try std.testing.expectEqual(!macos, try namesSymbol(image, "__errno_location"));
 }
 
 test "warm rebuild: a changed library set relinks, and equals a cold build" {
@@ -477,33 +560,55 @@ test "warm rebuild: a changed library set relinks, and equals a cold build" {
     try harness.skipUnlessRunnable(io);
     const root = ".toy-test-ffi-warm";
     defer Io.Dir.cwd().deleteTree(io, root) catch {};
-    const lib = try Io.Dir.cwd().readFileAlloc(io, test_lib_dir ++ "/libtoyffi.dylib", gpa, .unlimited);
+    const lib_file = if (try format() == .macho) "libtoyffi.dylib" else "libtoyffi.so";
+    const lib_path = try std.fs.path.join(gpa, &.{ try libDir(), lib_file });
+    defer gpa.free(lib_path);
+    const lib = try Io.Dir.cwd().readFileAlloc(io, lib_path, gpa, .unlimited);
     defer gpa.free(lib);
-    const w = try project(gpa, io, root, &.{ .{ "main.toy", add_src }, .{ "alt/libtoyffi.dylib", lib } });
+    const alt_lib = try std.fs.path.join(gpa, &.{ "alt", lib_file });
+    defer gpa.free(alt_lib);
+    const w = try project(gpa, io, root, &.{ .{ "main.toy", add_src }, .{ alt_lib, lib } });
     defer gpa.free(w);
     const alt = try std.fs.path.join(gpa, &.{ w, "alt" });
     defer gpa.free(alt);
 
-    try harness.buildIn(gpa, io, w, &.{ "build", "main.toy", "-L", test_lib_dir, "-o", "p1" });
+    try harness.buildIn(gpa, io, w, &.{ "build", "main.toy", "-L", try libDir(), "-o", "p1" });
     try std.testing.expectEqual(@as(u8, 42), try harness.runExitIn(gpa, io, w, "p1"));
     const first = try readIn(gpa, io, w, "p1");
     defer gpa.free(first);
-    try std.testing.expect(std.mem.indexOf(u8, first, test_lib_dir) != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, try libDir()) != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "libtoyffi2") == null);
 
     // Warm: the same sources, but the library now comes from alt/ and a second one is
     // loaded, so the rpath and the load commands must change.
-    try harness.buildIn(gpa, io, w, &.{ "build", "main.toy", "-L", alt, "-L", test_lib_dir, "-l", "toyffi2", "-o", "p2" });
+    try harness.buildIn(gpa, io, w, &.{ "build", "main.toy", "-L", alt, "-L", try libDir(), "-l", "toyffi2", "-o", "p2" });
     try std.testing.expectEqual(@as(u8, 42), try harness.runExitIn(gpa, io, w, "p2"));
     const warm = try readIn(gpa, io, w, "p2");
     defer gpa.free(warm);
     try std.testing.expect(std.mem.indexOf(u8, warm, alt) != null);
-    try std.testing.expect(std.mem.indexOf(u8, warm, "@rpath/libtoyffi2.dylib") != null);
+    var warm_bytes: []u8 = &.{};
+    defer gpa.free(warm_bytes);
+    try std.testing.expect(try loadCommand(gpa, io, w, "p2", "libtoyffi2", &warm_bytes) != null);
 
-    try harness.buildIn(gpa, io, w, &.{ "build", "main.toy", "-L", alt, "-L", test_lib_dir, "-l", "toyffi2", "-o", "p2", "--no-cache" });
+    try harness.buildIn(gpa, io, w, &.{ "build", "main.toy", "-L", alt, "-L", try libDir(), "-l", "toyffi2", "-o", "p2", "--no-cache" });
     const cold = try readIn(gpa, io, w, "p2");
     defer gpa.free(cold);
     try std.testing.expectEqualSlices(u8, cold, warm);
+}
+
+/// Whether `image`, a binary for the test target, names the C symbol `sym`, as its format
+/// spells it.
+fn namesSymbol(image: []const u8, sym: []const u8) !bool {
+    var buf: [128]u8 = undefined;
+    const pre = if (try format() == .macho) "_" else "";
+    return std.mem.indexOf(u8, image, try std.fmt.bufPrint(&buf, "{s}{s}\x00", .{ pre, sym })) != null;
+}
+
+/// Skip a test that checks externs against the system C library, whose exports toy reads
+/// from this machine: a cross build has none of the target's to read.
+fn skipUnlessHostTarget(io: Io) !void {
+    const host = harness.runner.Target.host orelse return harness.runner.skip(io, "this host is not a target toy builds for");
+    if (!host.eql((try harness.config()).target)) return harness.runner.skip(io, "the target's system C library is not on this machine");
 }
 
 fn readIn(gpa: std.mem.Allocator, io: Io, cwd_abs: []const u8, rel: []const u8) ![]u8 {
@@ -531,6 +636,7 @@ test "a shared-cache library records the versions the system linker does" {
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
+    if (try format() != .macho) return harness.runner.skip(io, "the shared cache is macOS's");
     const root = ".toy-test-ffi-versions";
     defer Io.Dir.cwd().deleteTree(io, root) catch {};
     const w = try project(gpa, io, root, &.{
