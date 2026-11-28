@@ -3,6 +3,11 @@
 //! runs: `native` (the default) on this machine, or `docker:<platform>` (for example
 //! `docker:linux/arm64`) in a container, so a Mac runs Linux binaries.
 //!
+//! The tests of the docker runner itself run only when `TOY_TEST_DOCKER=1` and a docker
+//! daemon answers: they are for a Mac that runs Linux binaries in OrbStack. A Linux CI
+//! runner tests Linux natively, and its docker cannot be relied on to match a local one
+//! (no arm64 emulation on an x86_64 host, a 16 MiB default stack limit on an arm64 one).
+//!
 //! A test that runs a binary asks `skipReason` first: a runner that cannot run the target,
 //! or a target toy cannot emit yet, is a skip that names why, never a failure.
 
@@ -369,12 +374,18 @@ test "runner: docker runs a program in a Linux container" {
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    if (!try haveDocker(gpa, io)) return skip(io, "no docker daemon on this host");
+    try skipUnlessDockerTests(gpa, io);
     const arch: Target.Arch = if (Target.host) |h| h.arch else .aarch64;
     try expectScriptRuns(gpa, io, .{ .docker = arch }, ".toy-test-runner-docker");
 }
 
-/// Whether a docker daemon answers; without one the docker runner tests skip.
+/// The docker runner tests are opt-in (`TOY_TEST_DOCKER=1`), and need a docker daemon.
+fn skipUnlessDockerTests(gpa: std.mem.Allocator, io: Io) !void {
+    const on = if (testing.environ.getPosix("TOY_TEST_DOCKER")) |v| std.mem.eql(u8, v, "1") else false;
+    if (!on) return skip(io, "the docker runner tests run only with TOY_TEST_DOCKER=1");
+    if (!try haveDocker(gpa, io)) return skip(io, "TOY_TEST_DOCKER=1 but no docker daemon answers on this host");
+}
+
 fn haveDocker(gpa: std.mem.Allocator, io: Io) !bool {
     const probe = std.process.run(gpa, io, .{ .argv = &.{ "docker", "info", "--format", "{{.OSType}}" } }) catch return false;
     defer gpa.free(probe.stdout);
@@ -387,7 +398,7 @@ test "runner: a docker run that times out leaves no container running" {
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    if (!try haveDocker(gpa, io)) return skip(io, "no docker daemon on this host");
+    try skipUnlessDockerTests(gpa, io);
     const dir = ".toy-test-runner-docker-timeout";
     Io.Dir.cwd().deleteTree(io, dir) catch {};
     defer Io.Dir.cwd().deleteTree(io, dir) catch {};
