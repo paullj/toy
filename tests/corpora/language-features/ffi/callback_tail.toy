@@ -1,0 +1,29 @@
+# expect: exit 0
+# expect: stdout "toy got from C\nkept alive\n"
+# libdir: "@harness"
+# toyffi_cb_str calls its callback in tail position (`return cb(s)`), so C leaves no frame
+# between the callback's adapter and the toy call into C. A collection inside the
+# callback still steps over to the caller's frame on the adapter's link, and keeps what
+# main holds.
+import std/io
+import std/ffi
+import std/gc
+import std/vec
+
+extern "toyffi" {
+    fn toyffi_cb_str(cb: fn(cstr) -> cstr) -> cstr
+}
+
+fn main() -> int {
+    keep: Vec[str] = []
+    keep.push("kept ".concat("alive"))
+    got := unsafe { toyffi_cb_str(fn(cs) {
+        junk: Vec[str] = []
+        junk.push("garbage ".concat("x"))
+        gc.collect()
+        "toy got ".concat(cs.to_str()).to_cstr()
+    }) }
+    io.println(got.to_str())
+    io.println(keep[0])
+    return 0
+}

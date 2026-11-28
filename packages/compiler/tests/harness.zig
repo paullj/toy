@@ -74,7 +74,13 @@ pub fn toyArgv(gpa: std.mem.Allocator, args: []const []const u8) ![]const []cons
         const names_target = for (args) |a| {
             if (std.mem.startsWith(u8, a, "--target")) break true;
         } else false;
-        if (!names_target) try argv.appendSlice(gpa, try targetArgs());
+        // Right after the verb, or first with none: at the end they would be the value of
+        // a trailing flag that lacks one.
+        const at = 1 + for (args, 0..) |a, i| {
+            if (std.mem.eql(u8, a, "--")) break 0;
+            if (std.mem.eql(u8, a, "build")) break i + 1;
+        } else 0;
+        if (!names_target) try argv.insertSlice(gpa, at, try targetArgs());
     }
     return argv.toOwnedSlice(gpa);
 }
@@ -84,6 +90,7 @@ pub const Verb = enum { build, run, check, other };
 /// What a `toy` command line does: `build` is also the verb of a bare `toy main.toy`, and
 /// `--emit` stops before code.
 pub fn verbOf(args: []const []const u8) Verb {
+    var bare_word = false;
     for (args) |a| {
         if (std.mem.eql(u8, a, "--")) break;
         if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) return .other;
@@ -91,9 +98,12 @@ pub fn verbOf(args: []const []const u8) Verb {
         if (std.mem.eql(u8, a, "build")) return .build;
         if (std.mem.eql(u8, a, "run")) return .run;
         if (std.mem.eql(u8, a, "check")) return .check;
-        if (std.mem.endsWith(u8, a, ".toy")) return .build;
+        if (std.mem.eql(u8, a, "explain") or std.mem.eql(u8, a, "lsp")) return .other;
+        bare_word = true;
     }
-    return .other;
+    // With no subcommand toy builds its words as files, whatever they are named. A word
+    // here may also be a flag's value; a line of only flags builds nothing either way.
+    return if (bare_word) .build else .other;
 }
 
 /// The skip a test of the `toy` command line `args` needs: a build must emit the test
@@ -514,4 +524,7 @@ test "verbOf: a bare file builds, --emit stops before code, and flags are not ve
     try t.expectEqual(Verb.check, verbOf(&.{ "check", "a.toy" }));
     try t.expectEqual(Verb.other, verbOf(&.{ "--emit", "parse", "a.toy" }));
     try t.expectEqual(Verb.other, verbOf(&.{ "explain", "R0001" }));
+    try t.expectEqual(Verb.build, verbOf(&.{ "fun", "-o", "f1" }));
+    try t.expectEqual(Verb.check, verbOf(&.{ "--color", "never", "check", "a.toy" }));
+    try t.expectEqual(Verb.other, verbOf(&.{"--help"}));
 }

@@ -56,6 +56,13 @@
 //! built for and where they run, e.g. `TOY_TEST_RUNNER=docker:linux/arm64` with
 //! `TOY_TEST_TARGET=aarch64-linux`.
 //!
+//! One machine can build the binaries and another run them, as CI does (#333): with
+//! `TOY_CORPUS_OUT=<dir>` each runnable fixture's binary is written to
+//! `<dir>/<fixture path>` (with `-O0`/`-O1` under GC stress) and nothing runs; with
+//! `TOY_CORPUS_IN=<dir>` those binaries run and are judged, and nothing is built.
+//! `TOY_CORPUS_RESULTS=<file>` writes one line per run (exit code or signal, and a hash of
+//! stdout), so the runs of two targets can be compared line for line.
+//!
 //! This file is its own test binary, `toy-corpus-test`. Run it under `zig build test`,
 //! or `zig build test-bin` then `./zig-out/bin/toy-corpus-test`. `TOY_CORPUS=<substr>`
 //! runs only the fixtures whose path contains it:
@@ -768,7 +775,8 @@ fn compileAndRun(
     const unexported = try libs.unexportedCalls(io, &graph, &tc);
     if (unexported.len > 0) return .{ .compile_error = try renderDiags(gpa, unexported) };
 
-    if (run_cfg.skipReason() != null) return .skipped_exec;
+    // A binary built for another machine to run needs only a target toy emits.
+    if (if (split == .out) !toyc.link.canEmit(target) else run_cfg.skipReason() != null) return .skipped_exec;
 
     var lowered = try DriverCodegen.lowerGraphProgram(gpa, io, cache, target, &graph, &res, &tc, .verify, profile, true, null, null, 0);
     const lp = switch (lowered) {
@@ -783,13 +791,7 @@ fn compileAndRun(
 
     const image = try DriverCodegen.buildImage(io, gpa, target, out_name, lp.text, lp.entry_off, lp.cstrings, lp.data_relocs, libs.linking, lp.debug);
     defer gpa.free(image);
-    {
-        const perms: Io.File.Permissions = .fromMode(0o755);
-        var f = try Io.Dir.cwd().createFile(io, out_name, .{ .permissions = perms });
-        defer f.close(io);
-        try f.writeStreamingAll(io, image);
-        try f.setPermissions(io, perms);
-    }
+    try runner.writeExecutable(io, out_name, image);
     const abs = try Io.Dir.cwd().realPathFileAlloc(io, out_name, gpa);
     defer gpa.free(abs);
     // The system verifier, where there is one, names a signing regression before the
@@ -800,7 +802,51 @@ fn compileAndRun(
             return .{ .compile_error = try std.fmt.allocPrint(gpa, "codesign rejected {s}\n", .{out_name}) };
         }
     }
+    if (split == .out) return .skipped_exec;
     return .{ .ran = try runBinary(gpa, io, run_cfg.runner, abs, e, cwd) };
+}
+
+/// Whether binaries are built here and run elsewhere, or run here having been built
+/// elsewhere, and their folder (`TOY_CORPUS_OUT`, `TOY_CORPUS_IN`). Read once before the
+/// workers start.
+var split: union(enum) { none, out: []const u8, in: []const u8 } = .none;
+
+/// Build `entry` and run it, or, under `split`, only build it or only run it. `tag` names
+/// the build among a fixture's several (GC stress levels).
+fn buildAndRun(gpa: std.mem.Allocator, io: Io, cache: Cache, entry: []const u8, out_name: []const u8, tag: []const u8, e: *const Expect, cwd: []const u8, profile: Profile) !RunResult {
+    const dir = switch (split) {
+        .none => return compileAndRun(gpa, io, cache, entry, out_name, e, cwd, profile),
+        inline .out, .in => |d| d,
+    };
+    const bin = try std.fmt.allocPrint(gpa, "{s}/{s}{s}", .{ dir, entry, tag });
+    defer gpa.free(bin);
+    if (split == .out) {
+        try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(bin).?);
+        return compileAndRun(gpa, io, cache, entry, bin, e, cwd, profile);
+    }
+    // The builder judged the compile errors.
+    if (e.cerr_expected) return .skipped_exec;
+    const abs = Io.Dir.cwd().realPathFileAlloc(io, bin, gpa) catch |err| switch (err) {
+        error.FileNotFound => return .{ .compile_error = try std.fmt.allocPrint(gpa, "no binary {s} in TOY_CORPUS_IN\n", .{bin}) },
+        else => return err,
+    };
+    defer gpa.free(abs);
+    return .{ .ran = try runBinary(gpa, io, run_cfg.runner, abs, e, cwd) };
+}
+
+/// One line of `TOY_CORPUS_RESULTS` for a run of `name`.
+fn record(gpa: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, r: RunResult) !void {
+    const ran = switch (r) {
+        .ran => |ran| ran,
+        else => return,
+    };
+    try out.print(gpa, "{s}: ", .{name});
+    switch (ran.term) {
+        .exited => |c| try out.print(gpa, "exit {d}", .{c}),
+        .signal => |sig| try out.print(gpa, "signal {d}", .{@intFromEnum(sig)}),
+        else => try out.print(gpa, "{any}", .{ran.term}),
+    }
+    try out.print(gpa, ", stdout {x:0>16}\n", .{std.hash.Wyhash.hash(0, ran.stdout)});
 }
 
 /// The absolute path of `dir`, relative to the folder of the fixture `entry`.
@@ -828,6 +874,12 @@ fn runBinary(gpa: std.mem.Allocator, io: Io, r: runner.Runner, abs: []const u8, 
         const eq = std.mem.indexOfScalar(u8, kv, '=').?;
         try env.put(kv[0..eq], kv[eq + 1 ..]);
     }
+    // A binary built on another machine records the folder of the test libraries there,
+    // which this machine does not have; both loaders search this variable first.
+    if (split == .in) for (e.libdir.items) |d| if (std.mem.eql(u8, d, "@harness")) {
+        try env.put(if (run_cfg.target.os == .macos) "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH", run_cfg.libDir());
+        break;
+    };
 
     const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, cwd, gpa);
     defer gpa.free(cwd_abs);
@@ -917,6 +969,7 @@ fn checkExpectFixture(
     entry: []const u8,
     out_name: []const u8,
     cwd: []const u8,
+    results: ?*std.ArrayList(u8),
 ) !?[]const u8 {
     const source = try Io.Dir.cwd().readFileAlloc(io, entry, gpa, .unlimited);
     defer gpa.free(source);
@@ -929,10 +982,13 @@ fn checkExpectFixture(
         runner.note(io, "corpus: {s} skipped: {s}\n", .{ entry, why });
         return null;
     }
+    // A host pin is about the machine that builds, which never built it for this one.
+    if (split == .in and pins.host != null) return null;
 
     if (!stress) {
-        var r = try compileAndRun(gpa, io, cache, entry, out_name, &e, cwd, .debug);
+        var r = try buildAndRun(gpa, io, cache, entry, out_name, "", &e, cwd, .debug);
         defer r.deinit(gpa);
+        if (results) |out| try record(gpa, out, entry, r);
         return judge(gpa, entry, e, r);
     }
     if (e.gc_stress_skip) return null;
@@ -941,13 +997,19 @@ fn checkExpectFixture(
         // A distinct binary per build: macOS can kill a binary rewritten at the same path.
         const out = try std.fmt.allocPrint(gpa, "{s}{s}", .{ out_name, lv.tag });
         defer gpa.free(out);
-        var r = try compileAndRun(gpa, io, cache, entry, out, &e, cwd, .{ .name = .debug, .opt = lv.opt, .gc_stress = true });
+        var r = try buildAndRun(gpa, io, cache, entry, out, lv.tag, &e, cwd, .{ .name = .debug, .opt = lv.opt, .gc_stress = true });
         defer r.deinit(gpa);
         const name = try std.fmt.allocPrint(gpa, "{s} [gc-stress {s}]", .{ entry, lv.tag });
         defer gpa.free(name);
+        if (results) |rs| try record(gpa, rs, name, r);
         if (try judge(gpa, name, e, r)) |msg| return msg;
     }
     return null;
+}
+
+fn nonEmptyEnv(name: []const u8) ?[]const u8 {
+    const v = testing.environ.getPosix(name) orelse return null;
+    return if (v.len == 0) null else v;
 }
 
 /// The GC stress mode, read once from `TOY_GC_STRESS` before the workers start.
@@ -1016,6 +1078,8 @@ const Run = struct {
     failures: []?[]const u8,
     /// Where `.expect` fixtures write their binaries, one name per fixture index.
     out_dir: []const u8,
+    /// Per fixture, its `TOY_CORPUS_RESULTS` lines; null when not asked for.
+    results: ?[]std.ArrayList(u8),
     next: std.atomic.Value(usize) = .init(0),
 
     /// `cwd` is the worker's own scratch dir, so a fixture that touches files never
@@ -1035,11 +1099,11 @@ const Run = struct {
     fn check(run: *Run, cache: Cache, cwd: []const u8, i: usize) !?[]const u8 {
         const f = run.fixtures[i];
         return switch (f.mode) {
-            .diagnostics => if (stress) null else checkFixture(run.gpa, run.io, cache, f.path),
+            .diagnostics => if (stress or split == .in) null else checkFixture(run.gpa, run.io, cache, f.path),
             .expect => {
                 const out_name = try std.fmt.allocPrint(run.gpa, "{s}/f{d}", .{ run.out_dir, i });
                 defer run.gpa.free(out_name);
-                return checkExpectFixture(run.gpa, run.io, cache, f.path, out_name, cwd);
+                return checkExpectFixture(run.gpa, run.io, cache, f.path, out_name, cwd, if (run.results) |rs| &rs[i] else null);
             },
         };
     }
@@ -1070,7 +1134,12 @@ fn runCorpus(gpa: std.mem.Allocator) !void {
     defer picked.deinit(gpa);
     stress = if (testing.environ.getPosix("TOY_GC_STRESS")) |v| v.len != 0 else false;
     run_cfg = try runner.Config.fromEnv(testing.environ, std.process.Environ.getPosix);
-    if (run_cfg.skipReason()) |why| runner.note(io, "corpus: fixtures are checked, not built or run: {s}\n", .{why});
+    split = if (nonEmptyEnv("TOY_CORPUS_OUT")) |d| .{ .out = d } else if (nonEmptyEnv("TOY_CORPUS_IN")) |d| .{ .in = d } else .none;
+    if (split == .in) if (run_cfg.skipReason()) |why| {
+        std.debug.print("corpus: TOY_CORPUS_IN binaries cannot run here: {s}\n", .{why});
+        return error.CannotRun;
+    };
+    if (split == .none) if (run_cfg.skipReason()) |why| runner.note(io, "corpus: fixtures are checked, not built or run: {s}\n", .{why});
     if (stress) std.debug.print("corpus: GC stress mode (--gc-stress at -O0 and -O1)\n", .{});
     const filter: ?[]const u8 = if (testing.environ.getPosix("TOY_CORPUS")) |sub| (if (sub.len == 0) null else sub) else null;
     for (all.items) |f| {
@@ -1091,7 +1160,14 @@ fn runCorpus(gpa: std.mem.Allocator) !void {
     const failures = try gpa.alloc(?[]const u8, picked.items.len);
     defer gpa.free(failures);
     @memset(failures, null);
-    var run: Run = .{ .gpa = gpa, .io = io, .fixtures = picked.items, .failures = failures, .out_dir = out_dir };
+    const results_path = nonEmptyEnv("TOY_CORPUS_RESULTS");
+    const results: ?[]std.ArrayList(u8) = if (results_path != null) try gpa.alloc(std.ArrayList(u8), picked.items.len) else null;
+    if (results) |rs| @memset(rs, .empty);
+    defer if (results) |rs| {
+        for (rs) |*r| r.deinit(gpa);
+        gpa.free(rs);
+    };
+    var run: Run = .{ .gpa = gpa, .io = io, .fixtures = picked.items, .failures = failures, .out_dir = out_dir, .results = results };
 
     // A cache per worker: two workers writing one entry at once would share its temp file.
     const workers = @min(picked.items.len, std.Thread.getCpuCount() catch 1);
@@ -1111,6 +1187,13 @@ fn runCorpus(gpa: std.mem.Allocator) !void {
             threads[w] = try std.Thread.spawn(.{}, Run.work, .{ &run, cache, cwd });
             spawned += 1;
         }
+    }
+
+    if (results) |rs| {
+        var all_lines: std.ArrayList(u8) = .empty;
+        defer all_lines.deinit(gpa);
+        for (rs) |r| try all_lines.appendSlice(gpa, r.items);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = results_path.?, .data = all_lines.items });
     }
 
     var failed: usize = 0;
@@ -1469,4 +1552,16 @@ test "pins: # target: picks the check's target, # host: keeps a fixture to a bui
     }
     try testing.expectError(error.BadHostDirective, parsePins("# host: windows\n"));
     try testing.expectError(error.BadTargetDirective, parsePins("# target: sparc-linux\n"));
+}
+
+test "expect harness: a results line holds the exit or signal and a hash of stdout, nothing for a build only" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try record(gpa, &out, "a.toy", .{ .ran = .{ .term = .{ .exited = 3 }, .stdout = "hi\n" } });
+    try record(gpa, &out, "b.toy [gc-stress -O1]", .{ .ran = .{ .term = .{ .signal = @enumFromInt(11) }, .stdout = "" } });
+    try record(gpa, &out, "c.toy", .skipped_exec);
+    const want = try std.fmt.allocPrint(gpa, "a.toy: exit 3, stdout {x:0>16}\nb.toy [gc-stress -O1]: signal 11, stdout {x:0>16}\n", .{ std.hash.Wyhash.hash(0, "hi\n"), std.hash.Wyhash.hash(0, "") });
+    defer gpa.free(want);
+    try testing.expectEqualStrings(want, out.items);
 }

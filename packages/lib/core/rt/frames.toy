@@ -39,12 +39,15 @@ pub fn caller_sp(frame: int) -> int {
 }
 
 # The frame of `frame`'s caller, or 0 where the walk ends. `in_c`: the return address is in
-# C, so the caller is reached over the C frames on a callback's link, if any.
+# C, so the caller is reached over the C frames on a callback's link, if any. A link is
+# followed even when the return address is in toy code: C that calls the callback in
+# tail position (`return cb(x)`) has left no frame, so a `$cfn` returns straight into its
+# `$ccall`.
 pub fn caller(frame: int, in_c: bool) -> int {
     next := word(frame)
-    if !in_c { return next }
-    if (next & 1) == 0 { return 0 }
-    return next - 1
+    if (next & 1) != 0 { return next - 1 }
+    if in_c { return 0 }
+    return next
 }
 
 # Called by a `$ccall` adapter with its own frame; returns the frame it replaces, for

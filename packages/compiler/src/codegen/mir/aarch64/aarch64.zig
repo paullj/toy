@@ -539,7 +539,11 @@ test "mir: a loop closed by a cond_br polls too" {
 }
 
 test "a hand-built main links to an image that returns 42 (no front-end)" {
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const target = Target.host orelse return error.SkipZigTest;
+    if (target.arch != .aarch64) return error.SkipZigTest;
+    const backend = for (&@import("../../CodegenMir.zig").CodegenMir(@This()).backends) |*b| {
+        if (b.c_abi == target.cAbi()) break b;
+    } else unreachable;
 
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
@@ -559,7 +563,7 @@ test "a hand-built main links to an image that returns 42 (no front-end)" {
         .literals = try gpa.alloc(Link.Literal, 0),
     }};
 
-    const image = try @import("../../../link/emit.zig").emitExecutable(io, gpa, &@import("../../CodegenMir.zig").CodegenMir(@This()).backends[0], &fns, .{ .kind = .user_fn, .name = "main" }, .{ .identifier = "m" });
+    const image = try @import("../../../link/emit.zig").emitExecutable(io, gpa, backend, &fns, .{ .kind = .user_fn, .name = "main" }, .{ .identifier = "m", .target = target });
     defer gpa.free(image);
 
     var tmp = testing.tmpDir(.{});
@@ -579,7 +583,7 @@ test "a hand-built main links to an image that returns 42 (no front-end)" {
 
     const abs = try std.Io.Dir.cwd().realPathFileAlloc(io, out_path, gpa);
     defer gpa.free(abs);
-    {
+    if (target.os == .macos) {
         var cs = try std.process.spawn(io, .{ .argv = &.{ "codesign", "-v", abs } });
         const cs_term = try cs.wait(io);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_term);
