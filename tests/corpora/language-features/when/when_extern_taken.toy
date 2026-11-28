@@ -1,3 +1,4 @@
+# host: any
 # Feature: an extern that the taken when arm calls is imported, so its library must export
 # it.
 # expect: compile-error "[R0019]: C symbol 'toy_no_such_symbol' is not exported by the system C library"

@@ -36,10 +36,6 @@ pub const Request = struct {
 
 /// A problem with a `-l` value: a usage error, since it is not in any source file.
 /// `note` says what the message's neutral words are on the target.
-/// Every code the library checks report. They need a reader of the target's libraries,
-/// so a target without one cannot report them.
-pub const library_codes = [_]codes.Code{ .R0015, .R0016, .R0017, .R0018, .R0019 };
-
 pub const CliError = struct { code: codes.Code, message: []const u8, note: ?[]const u8 };
 
 /// Everything is allocated in `arena`, so one `deinit` frees it.
@@ -48,11 +44,14 @@ pub const Result = struct {
     resolver: *const LibResolver.Resolver,
     linking: LibResolver.Linking,
     cli_errors: []const CliError,
+    /// One line per library taken unread (`LibResolver.Found.unverified`): its symbols
+    /// are not checked, which a build says rather than passing in silence.
+    unchecked: []const []const u8,
     /// At the library string of an `extern "name"` block, or at a conflicting extern.
     diags: []const Diagnostic,
     sites: []const Site,
-    /// Parallel to `linking.libraries`.
-    exports: []const LibResolver.Exports,
+    /// Parallel to `linking.libraries`; null for a library taken unread.
+    exports: []const ?LibResolver.Exports,
     reexports: LibResolver.Cache,
     conflicted: std.StringHashMapUnmanaged(void),
     /// The notes of `diags` and of `unexported`'s diagnostics.
@@ -87,7 +86,7 @@ pub const Result = struct {
         // A symbol already in conflict is not checked as well: one error per bad extern.
         for (self.sites) |site| {
             if (!imported.contains(site.sym) or self.conflicted.contains(site.sym)) continue;
-            const exports = if (site.bound.library) |l| self.exports[l] else self.resolver.system;
+            const exports = if (site.bound.library) |l| self.exports[l] orelse continue else self.resolver.system;
             if (try self.resolver.has(a, io, &self.reexports, exports, site.sym)) continue;
             const s = site.bound.site.?;
             const message = if (site.bare)
@@ -208,7 +207,8 @@ const Builder = struct {
     dirs: []const []const u8,
     libraries: std.ArrayList(Image.Library) = .empty,
     /// Parallel to `libraries`.
-    exports: std.ArrayList(LibResolver.Exports) = .empty,
+    exports: std.ArrayList(?LibResolver.Exports) = .empty,
+    unchecked: std.ArrayList([]const u8) = .empty,
     reexports: LibResolver.Cache = .empty,
     search_paths: std.ArrayList([]const u8) = .empty,
     /// Each name looked up so far.
@@ -216,18 +216,20 @@ const Builder = struct {
 
     /// The library a resolved name adds, deduplicated by runtime name.
     fn add(b: *Builder, found: LibResolver.Found) !Bound.Library {
-        const d = switch (found) {
+        const library, const exports, const search_path = switch (found) {
             .system => return null,
-            .library => |d| d,
+            .library => |d| .{ d.library, d.exports, d.search_path },
+            .unverified => |l| .{ l, null, null },
             else => unreachable,
         };
         for (b.libraries.items, 0..) |have, i| {
-            if (std.mem.eql(u8, have.name, d.library.name)) return @intCast(i);
+            if (std.mem.eql(u8, have.name, library.name)) return @intCast(i);
         }
         if (b.libraries.items.len == b.r.max_libraries) return error.TooManyLibraries;
-        try b.libraries.append(b.a, d.library);
-        try b.exports.append(b.a, d.exports);
-        if (d.search_path) |r| {
+        try b.libraries.append(b.a, library);
+        try b.exports.append(b.a, exports);
+        if (exports == null) if (b.r.unchecked_reason) |why| try b.unchecked.append(b.a, try std.fmt.allocPrint(b.a, "library '{s}' {s}, so toy does not check that it exports the C symbols the program calls", .{ library.name, why }));
+        if (search_path) |r| {
             for (b.search_paths.items) |have| {
                 if (std.mem.eql(u8, have, r)) break;
             } else try b.search_paths.append(b.a, r);
@@ -239,7 +241,7 @@ const Builder = struct {
     fn resolve(b: *Builder, name: []const u8, library: *Bound.Library) !?struct { code: codes.Code, message: []const u8, note: ?[]const u8 } {
         const found = try b.r.find(b.a, b.io, name, b.dirs);
         switch (found) {
-            .system, .library => {
+            .system, .library, .unverified => {
                 library.* = try b.add(found);
                 return null;
             },
@@ -328,21 +330,6 @@ const LibPhrase = struct {
     }
 };
 
-/// Whether the program names a library of its own: a `-l`, or an `extern "lib"` block.
-/// Any other extern binds to the system C library, which every target has.
-pub fn namesLibraries(graph: *const Graph.Graph, req: Request) bool {
-    if (req.libs.len != 0) return true;
-    for (graph.modules) |*m| {
-        const tree = m.tree();
-        const prog = tree.nodes[Ast.root(tree.nodes).int()];
-        if (prog.tag != .program) continue;
-        for (Ast.rangeSlice(tree, prog.lhs.int())) |idx| {
-            if (tree.nodes[idx.int()].tag == .extern_fn_decl and Ast.externLibrary(tree, m.tokens, m.source, idx) != null) return true;
-        }
-    }
-    return false;
-}
-
 /// Collect and resolve the program's libraries through the target's `resolver`. `graph`
 /// must have discovered cleanly.
 pub fn collect(gpa: std.mem.Allocator, io: Io, graph: *const Graph.Graph, req: Request, resolver: *const LibResolver.Resolver) !Result {
@@ -417,6 +404,14 @@ pub fn collect(gpa: std.mem.Allocator, io: Io, graph: *const Graph.Graph, req: R
         }
     }
 
+    // The bundled modules' bare externs are toy's own and always exported; a user's
+    // goes unchecked on a host without the target's C library, which a build says.
+    const user_bare = for (sites.items) |st| {
+        if (st.bare and !graph.modules[st.bound.site.?.module].bundled) break true;
+    } else false;
+    if (user_bare) if (resolver.unchecked_reason) |why| if (!try resolver.systemOnDisk(a, io, &b.reexports))
+        try b.unchecked.append(a, try std.fmt.allocPrint(a, sys ++ " {s}, so toy does not check that it exports the C symbols bare externs call", .{why}));
+
     var bindings: std.ArrayList(LibResolver.Binding) = .empty;
     for (bound.keys(), bound.values()) |sym, v| {
         if (v.library) |l| try bindings.append(a, .{ .name = sym, .library = l });
@@ -432,6 +427,7 @@ pub fn collect(gpa: std.mem.Allocator, io: Io, graph: *const Graph.Graph, req: R
         .resolver = resolver,
         .linking = .{ .libraries = b.libraries.items, .search_paths = b.search_paths.items, .bindings = bindings.items },
         .cli_errors = cli_errors.items,
+        .unchecked = b.unchecked.items,
         .diags = diags.items,
         .sites = sites.items,
         .exports = b.exports.items,
@@ -580,23 +576,6 @@ fn freeGraphOfMods(gpa: std.mem.Allocator, g: *Graph.Graph) void {
         if (m.pub_bits.len != 0) gpa.free(m.pub_bits);
     }
     g.deinit(gpa);
-}
-
-test "a program names libraries when the command line gives -l or an extern block names one" {
-    const gpa = testing.allocator;
-    var bare = try graphOfMods(gpa, &.{
-        .{ .path = "main", .src = "fn main() -> int { 0 }\n" },
-        .{ .path = "core/c", .src = "pub extern fn strlen(p: rawptr) -> int\n", .bundled = true },
-    });
-    defer freeGraphOfMods(gpa, &bare);
-    try testing.expect(!namesLibraries(&bare, .{}));
-    try testing.expect(namesLibraries(&bare, .{ .libs = &.{"z"} }));
-    var system = try graphOfMods(gpa, &.{.{ .path = "main", .src = "extern fn labs(x: int) -> int\nextern { fn abs(x: int32) -> int32 }\nfn main() -> int { 0 }\n" }});
-    defer freeGraphOfMods(gpa, &system);
-    try testing.expect(!namesLibraries(&system, .{}));
-    var ext = try graphOfMods(gpa, &.{.{ .path = "main", .src = "extern \"z\" { fn crc32(c: int, p: rawptr, n: int32) -> int }\nfn main() -> int { 0 }\n" }});
-    defer freeGraphOfMods(gpa, &ext);
-    try testing.expect(namesLibraries(&ext, .{}));
 }
 
 test "a block that binds a symbol the runtime imports is R0018 at the block's extern" {
@@ -776,4 +755,55 @@ test "-l z and /usr/lib/libz.1.dylib load one shared-cache library" {
     try testing.expectEqual(@as(usize, 1), r.linking.libraries.len);
     try testing.expectEqualStrings("/usr/lib/libz.1.dylib", r.linking.libraries[0].name);
     try testing.expectEqual(@as(?Image.LibraryIndex, 0), r.linking.libraryOf("crc32"));
+}
+
+test "an ELF cross build: a library on disk is read, a runtime name or .so path is taken unread with a note, a plain name is not found" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var pa: std.heap.ArenaAllocator = .init(gpa);
+    defer pa.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", pa.allocator());
+    const ElfLib = @import("../link/ElfLib.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "libtoyq.so", .data = try ElfLib.fakeSharedObject(pa.allocator(), .aarch64, "libtoyq.so", &.{}, &.{"q_one"}) });
+    const src =
+        \\extern "toyq" {
+        \\    fn q_one() -> int
+        \\    fn q_nope() -> int
+        \\}
+        \\extern "libtoy-nope.so.1" { fn n_one() -> int }
+        \\extern "/opt/toy-nope/libp.so" { fn p_one() -> int }
+        \\extern "toy-no-such-lib" { fn z_one() -> int }
+        \\extern fn toy_bare() -> int
+        \\fn main() -> int { 0 }
+        \\
+    ;
+    var g = try graphOfMods(gpa, &.{.{ .path = "main", .src = src }});
+    defer freeGraphOfMods(gpa, &g);
+    var r = try collect(gpa, io, &g, .{ .dirs = &.{dir}, .libs = &.{"libtoy-nope.so.1"} }, LibResolver.of(.aarch64_linux));
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 0), r.cli_errors.len);
+    try testing.expectEqual(@as(usize, 1), r.diags.len);
+    try testing.expectEqual(codes.Code.R0016, r.diags[0].code);
+    try testing.expect(std.mem.startsWith(u8, r.diags[0].message, "library 'toy-no-such-lib' not found in "));
+    try testing.expect(std.mem.endsWith(u8, r.diags[0].message, ", /usr/local/lib, /usr/lib/aarch64-linux-gnu, /lib/aarch64-linux-gnu, /usr/lib64, /lib64, /usr/lib or /lib"));
+    try testing.expectEqualStrings("on Linux toy looked for libtoy-no-such-lib.so; a library that is not on this machine is named by the file the loader looks for, such as libtoy-no-such-lib.so.1", r.notes().of(r.diags[0])[0].message);
+
+    try testing.expectEqual(@as(usize, 3), r.linking.libraries.len);
+    try testing.expectEqualStrings("libtoy-nope.so.1", r.linking.libraries[0].name);
+    try testing.expectEqualStrings("libtoyq.so", r.linking.libraries[1].name);
+    try testing.expectEqualStrings("/opt/toy-nope/libp.so", r.linking.libraries[2].name);
+    try testing.expectEqualStrings(dir, r.linking.search_paths[0]);
+    var cache: LibResolver.Cache = .empty;
+    const system_here = try r.resolver.systemOnDisk(pa.allocator(), io, &cache);
+    try testing.expectEqual(@as(usize, if (system_here) 2 else 3), r.unchecked.len);
+    try testing.expectEqualStrings("library 'libtoy-nope.so.1' is not on this machine, so toy does not check that it exports the C symbols the program calls", r.unchecked[0]);
+    if (!system_here) try testing.expectEqualStrings("the system C library is not on this machine, so toy does not check that it exports the C symbols bare externs call", r.unchecked[2]);
+
+    const diags = try r.unexported(io, &.{ "q_one", "q_nope", "n_one", "p_one" });
+    try testing.expectEqual(@as(usize, 1), diags.len);
+    try testing.expectEqualStrings("C symbol 'q_nope' is not exported by library 'toyq'", diags[0].message);
 }

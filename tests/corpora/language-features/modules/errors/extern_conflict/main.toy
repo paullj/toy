@@ -1,3 +1,4 @@
+# host: macos
 # expect: compile-error "[R0018]: C symbol 'crc32' is bound to library"
 # One C symbol comes from one library: zlib binds crc32 to libz, this module to libSystem.
 import zlib

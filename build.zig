@@ -110,26 +110,34 @@ pub fn build(b: *std.Build) void {
     test_bin_step.dependOn(&install_exe.step);
 
     // The C libraries the FFI corpus fixtures and integration tests link, built from
-    // tests/corpora/language-features/ffi/clib into zig-out/test-lib. A test reaches
-    // them through `test_lib_dir`, the folder it passes as `-L`.
-    const test_lib_dest: std.Build.InstallDir = .{ .custom = "test-lib" };
-    const test_lib_dir = b.getInstallPath(test_lib_dest, "");
+    // tests/corpora/language-features/ffi/clib into zig-out/test-lib for the host, and
+    // into zig-out/test-lib/<target> for each Linux target, so a test that builds for one
+    // (TOY_TEST_TARGET) finds that target's libraries. A test reaches them through
+    // `test_lib_dir`, the folder it passes as `-L`, or its subfolder.
+    const test_lib_dir = b.getInstallPath(.{ .custom = "test-lib" }, "");
     const test_lib_step = b.step("test-lib", "Build the C libraries the FFI tests link into zig-out/test-lib");
-    var test_lib_installs: [2]*std.Build.Step = undefined;
-    for ([_][]const u8{ "toyffi", "toyffi2" }, &test_lib_installs) |name, *slot| {
+    var test_lib_installs: std.ArrayList(*std.Build.Step) = .empty;
+    const linux_targets = [_]struct { name: []const u8, query: std.Target.Query }{
+        .{ .name = "aarch64-linux", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } },
+        .{ .name = "x86_64-linux", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } },
+    };
+    const lib_builds = [_]struct { dest: []const u8, target: std.Build.ResolvedTarget }{
+        .{ .dest = "test-lib", .target = target },
+        .{ .dest = "test-lib/" ++ linux_targets[0].name, .target = b.resolveTargetQuery(linux_targets[0].query) },
+        .{ .dest = "test-lib/" ++ linux_targets[1].name, .target = b.resolveTargetQuery(linux_targets[1].query) },
+    };
+    for (lib_builds) |lb| for ([_][]const u8{ "toyffi", "toyffi2" }) |name| {
         const lib = b.addLibrary(.{
             .name = name,
             .linkage = .dynamic,
-            .root_module = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libc = true }),
+            .root_module = b.createModule(.{ .target = lb.target, .optimize = .ReleaseSafe, .link_libc = true }),
         });
         lib.root_module.addCSourceFile(.{ .file = b.path(b.fmt("tests/corpora/language-features/ffi/clib/{s}.c", .{name})) });
-        const inst = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = test_lib_dest } });
+        const inst = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = lb.dest } } });
         test_bin_step.dependOn(&inst.step);
         test_lib_step.dependOn(&inst.step);
-        slot.* = &inst.step;
-    }
-    const corpus_options = b.addOptions();
-    corpus_options.addOption([]const u8, "test_lib_dir", test_lib_dir);
+        test_lib_installs.append(b.allocator, &inst.step) catch @panic("OOM");
+    };
 
     // Integration tests consume the compiler as a BLACK BOX through the published
     // `toy_compiler` module (root.zig's pub exports) — `@import("toy_compiler")`,
@@ -171,6 +179,7 @@ pub fn build(b: *std.Build) void {
     // a container (TOY_TEST_RUNNER=docker:<platform>) through this script.
     const runner_options = b.addOptions();
     runner_options.addOption([]const u8, "docker_script", b.pathFromRoot("tests/run-docker.sh"));
+    runner_options.addOption([]const u8, "test_lib_dir", test_lib_dir);
     integration_mod.addOptions("runner_options", runner_options);
     const integration_tests = b.addTest(.{
         .name = "toy-integration-test",
@@ -178,7 +187,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_integration = b.addRunArtifact(integration_tests);
     run_integration.step.dependOn(&install_exe.step);
-    for (test_lib_installs) |st| run_integration.step.dependOn(st);
+    for (test_lib_installs.items) |st| run_integration.step.dependOn(st);
     test_step.dependOn(&run_integration.step);
     // Install the integration binary too so it runs directly
     // (`./zig-out/bin/toy-integration-test`) alongside toy-test under `test-bin`.
@@ -196,10 +205,9 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "toy_compiler", .module = mod }},
         }),
     });
-    corpus_tests.root_module.addOptions("test_options", corpus_options);
     corpus_tests.root_module.addOptions("runner_options", runner_options);
     const run_corpus = b.addRunArtifact(corpus_tests);
-    for (test_lib_installs) |st| run_corpus.step.dependOn(st);
+    for (test_lib_installs.items) |st| run_corpus.step.dependOn(st);
     test_step.dependOn(&run_corpus.step);
     test_bin_step.dependOn(&b.addInstallArtifact(corpus_tests, .{}).step);
 

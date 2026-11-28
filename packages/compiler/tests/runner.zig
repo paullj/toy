@@ -14,6 +14,10 @@ pub const Target = toyc.Target;
 /// The script that starts a container; scripts and agents call the same one.
 const docker_script: []const u8 = @import("runner_options").docker_script;
 
+/// Where build.zig puts the C libraries the FFI tests link: the host's here, each Linux
+/// target's in a subfolder named by its triple.
+const test_lib_dir: []const u8 = @import("runner_options").test_lib_dir;
+
 pub const Runner = union(enum) {
     native,
     /// A Linux container of this arch.
@@ -85,6 +89,16 @@ pub const Config = struct {
         if (!c.explicit_target) return &.{};
         buf.* = .{ "--target", c.target.name() };
         return buf;
+    }
+
+    /// The folder of the FFI test libraries built for the test target, to pass as `-L`.
+    pub fn libDir(c: Config) []const u8 {
+        if (Target.host) |h| if (h.eql(c.target)) return test_lib_dir;
+        return switch (c.target.arch) {
+            inline else => |a| switch (c.target.os) {
+                inline else => |o| test_lib_dir ++ "/" ++ @tagName(a) ++ "-" ++ @tagName(o),
+            },
+        };
     }
 
     /// Why a test that builds and runs a binary cannot, or null when it can.
@@ -160,7 +174,8 @@ pub fn run(r: Runner, gpa: std.mem.Allocator, io: Io, o: RunOptions) !std.proces
             try owned.append(gpa, status);
             defer Io.Dir.cwd().deleteFile(io, status) catch {};
 
-            try argv.appendSlice(gpa, &.{ "bash", docker_script, dockerPlatform(a), "-n", name, "-S", status });
+            // A binary linking an FFI test library finds it through a run path to its folder.
+            try argv.appendSlice(gpa, &.{ "bash", docker_script, dockerPlatform(a), "-n", name, "-S", status, "-m", test_lib_dir });
             if (o.cwd) |c| try argv.appendSlice(gpa, &.{ "-C", c });
             if (o.stack_kib) |kib| {
                 const s = try std.fmt.allocPrint(gpa, "{d}", .{kib});

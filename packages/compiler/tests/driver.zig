@@ -5617,7 +5617,7 @@ test "`toy check --target` checks for that target's os, and a build for one toy 
     }
 }
 
-test "`toy check` for a target whose libraries toy cannot read says it skips the library checks, and a build refuses named ones (#422, #433)" {
+test "`toy check` and `toy build` for aarch64-linux resolve the libraries a program names (#435)" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -5630,35 +5630,25 @@ test "`toy check` for a target whose libraries toy cannot read says it skips the
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = plain, .data = "fn main() -> int {\n    return 0\n}\n" });
     const ext = dir_name ++ "/ext.toy";
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = ext, .data = "extern \"toyz\" { fn labs(x: int) -> int }\nfn main() -> int {\n    return 0\n}\n" });
-    const note = "note: library and extern symbol checks are skipped for aarch64-linux: toy cannot read its shared libraries yet\n";
-    const Case = struct { args: []const []const u8, err: []const u8 };
+    const Case = struct { args: []const []const u8, code: u8, out: []const u8, err: []const u8 };
+    const missing_l = "error[R0016]: library 'nosuchlibxyz' not found in /usr/local/lib, /usr/lib/aarch64-linux-gnu, /lib/aarch64-linux-gnu, /usr/lib64, /lib64, /usr/lib or /lib (-l nosuchlibxyz)\n";
     const cases = [_]Case{
-        .{ .args = &.{ "check", "--target", "aarch64-linux", plain }, .err = "" },
-        .{ .args = &.{ "check", "--target", "aarch64-linux", ext }, .err = note },
-        .{ .args = &.{ "check", "--target", "aarch64-linux", "-l", "nosuchlibxyz", plain }, .err = note },
+        .{ .args = &.{ "check", "--target", "aarch64-linux", plain }, .code = 0, .out = "", .err = "" },
+        .{ .args = &.{ "check", "--target", "aarch64-linux", ext }, .code = 1, .out = "error[R0016]: library 'toyz' not found", .err = "" },
+        .{ .args = &.{ "check", "--target", "aarch64-linux", "-l", "nosuchlibxyz", plain }, .code = 2, .out = "", .err = missing_l },
+        .{ .args = &.{ "build", "--target", "aarch64-linux", "-o", dir_name ++ "/never", ext }, .code = 1, .out = "error[R0016]: library 'toyz' not found", .err = "" },
+        .{ .args = &.{ "build", "--target", "aarch64-linux", "-l", "nosuchlibxyz", "-o", dir_name ++ "/never", plain }, .code = 2, .out = "", .err = missing_l },
     };
     for (cases) |c| {
         const res = try spawnToyBoth(gpa, io, c.args);
         defer gpa.free(res.out);
         defer gpa.free(res.err);
         errdefer std.debug.print("{s}\n{s}\n", .{ res.out, res.err });
-        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
-        try testing.expectEqualStrings("", res.out);
-        try testing.expectEqualStrings(c.err, res.err);
+        try testing.expectEqual(std.process.Child.Term{ .exited = c.code }, res.term);
+        try testing.expect(std.mem.startsWith(u8, res.out, c.out));
+        try testing.expect(std.mem.startsWith(u8, res.err, c.err));
     }
-    // A build cannot skip them: it binds every import to a library.
-    const refused = "error: a program that names a library cannot be built for aarch64-linux yet: toy cannot read its shared libraries\n";
-    for ([_][]const []const u8{
-        &.{ "build", "--target", "aarch64-linux", "-o", dir_name ++ "/never", ext },
-        &.{ "build", "--target", "aarch64-linux", "-l", "nosuchlibxyz", "-o", dir_name ++ "/never", plain },
-    }) |args| {
-        const res = try spawnToyBoth(gpa, io, args);
-        defer gpa.free(res.out);
-        defer gpa.free(res.err);
-        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, res.term);
-        try testing.expectEqualStrings(refused, res.err);
-        try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dir_name ++ "/never", .{}));
-    }
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dir_name ++ "/never", .{}));
     // An extern that names no library binds to the system C library, as the runtime's do.
     const bare = dir_name ++ "/bare.toy";
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = bare, .data = "extern fn putchar(c: int32) -> int32\nextern { fn labs(x: int) -> int }\nfn main() -> int {\n    unsafe { putchar(65) }\n    return unsafe { labs(0) }\n}\n" });

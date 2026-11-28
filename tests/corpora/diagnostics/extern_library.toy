@@ -1,3 +1,4 @@
+# host: macos
 # A library is resolved when the program links (and when `toy check` runs): each
 # block that names one it cannot load is one error at its library string.
 extern "toy-no-such-lib" {  #~ ERROR [R0016] library 'toy-no-such-lib' not found in /usr/local/lib, /usr/lib or the system library cache

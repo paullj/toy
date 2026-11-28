@@ -325,7 +325,9 @@ pub fn put(c: int32) {
 Each library a program names is loaded by the binary as a shared library, and each C
 function binds to the library of its block, so the loader looks it up there. The
 system C library is always loaded first. On macOS each library is one `LC_LOAD_DYLIB`,
-the system C library is libSystem, and the binding is dyld's two-level namespace.
+the system C library is libSystem, and the binding is dyld's two-level namespace. On
+Linux each library is one `DT_NEEDED`, the system C library is glibc (`libc.so.6` and
+`libm.so.6`), and the loader's namespace is flat.
 
 ```toy
 extern "sqlite3" {
@@ -343,21 +345,32 @@ fn main() -> int {
 ```
 
 ```
-toy build main.toy -L path/to/lib     # finds path/to/lib/libtoyffi.dylib on macOS
+toy build main.toy -L path/to/lib     # finds libtoyffi.dylib on macOS, libtoyffi.so on Linux
 toy run main.toy -L path/to/lib -l z  # also loads libz
 ```
 
 **Finding a library.** A name such as `"toyffi"` or `-l toyffi` is looked up as the
-shared library `libtoyffi` in each `-L` folder in order, then in `/usr/local/lib` and
-`/usr/lib`, then in the system library cache. On macOS a shared library is
-`libtoyffi.dylib`, and the system library cache is the dyld shared cache, where macOS
-keeps its system libraries (`z`, `sqlite3`, `curl`, ...) with no file on disk. A name
-that contains a `/` or ends in the shared library extension is a path, used as given,
-relative to the working directory. `"c"`, `"m"`, `"pthread"`, `"dl"` and `"System"`
-name the system C library itself and add nothing. The same
+shared library `libtoyffi` in each `-L` folder in order, then in the target's system
+folders. On macOS a shared library is `libtoyffi.dylib`, the folders are `/usr/local/lib`
+and `/usr/lib`, and then comes the dyld shared cache, where macOS keeps its system
+libraries (`z`, `sqlite3`, `curl`, ...) with no file on disk. On Linux it is
+`libtoyffi.so`, and the folders are `/usr/local/lib`, the target's multiarch folders
+(`/usr/lib/aarch64-linux-gnu`, `/lib/aarch64-linux-gnu`), `/usr/lib64`, `/lib64`,
+`/usr/lib` and `/lib`. A name that contains a `/` or ends in the shared library
+extension (on Linux, also a versioned file such as `libz.so.1`) is a path, used as
+given, relative to the working directory. `"c"`, `"m"`, `"pthread"` and `"dl"` name the
+system C library itself and add nothing, as do `"System"` on macOS and the runtime names
+of glibc's libraries on Linux. The same
 library named twice, by blocks in several modules or by `-l`, is loaded once. A block
 with no functions binds nothing, so it links nothing; use `-l` to load a library
 without declaring a function of it.
+
+**Cross builds.** A build for Linux on a machine that does not have the target's
+libraries cannot find a plain name, since only the file says which `libfoo.so.<N>` the
+loader opens. Name that file instead: `-l libfoo.so.1` or `extern "libfoo.so.1"`. A
+runtime name or a `.so` path that is not on disk is recorded as given, and the build
+says in a note that its C symbols go unchecked; so are a bare `extern fn`'s when the
+target's system C library is not on disk.
 
 **`-l` and `-L`.** `build`, `run` and `check` take both, repeatable, attached or not
 (`-lz`, `-L lib`). `-l name` loads a library even when no block names it; a function
@@ -369,13 +382,14 @@ reports the same errors. A `-L` that is not a folder is a usage error.
 R0018 and R0019), or for a `-l` as a usage error (exit 2) naming the flag. The messages
 use the same words on every target. Where one names the system C library, a shared
 library or the system library cache, a note under it names the real file for the target
-(on macOS: libSystem, `lib<name>.dylib` and the dyld shared cache):
+(on macOS: libSystem, `lib<name>.dylib` and the dyld shared cache; on Linux: glibc
+(`libc.so.6`) and `lib<name>.so`):
 
 | code | when |
 |---|---|
 | R0015 | the name is a static archive or object (`.a`, `.o`), or only `lib<name>.a` exists |
 | R0016 | no shared library `lib<name>` in any searched folder; the error lists them |
-| R0017 | the file is not a shared library the target loads (on macOS, an arm64 Mach-O dylib) |
+| R0017 | the file is not a shared library the target loads (on macOS an arm64 Mach-O dylib, on Linux an ELF shared object of the target's machine; a linker script is refused with the library it names) |
 | R0018 | one C symbol is bound to two different libraries, or a block binds one the toy runtime or std imports from the system C library |
 | R0019 | the library does not export the extern's C symbol (a bare `extern fn` is checked against the system C library); reported at the extern, and only for an extern the program calls outside an untaken `when` arm |
 
@@ -406,6 +420,13 @@ one `clang` records; the compatibility version is the same.
 
 libSystem is always recorded with fixed versions, so a program's bytes do not depend
 on the macOS it was built on unless it links another shared-cache library.
+
+**Where the loader finds it at run time (Linux).** The binary records each library by
+its `DT_SONAME` (`libtoyffi.so`, `libz.so.1`), as the system linker does. A library found
+outside the system folders also gets that folder as a `DT_RUNPATH`, so the program
+runs where it was built; to ship it elsewhere, put the library in a system folder or run
+with `LD_LIBRARY_PATH`. A library with no `DT_SONAME` is recorded by the absolute path
+it was found at. A runtime name taken unread (a cross build) is recorded as given.
 
 The libraries are worked out again on every build from the sources and flags; the
 linked image is never cached, so a warm build after changing `-l`, `-L` or a block's
