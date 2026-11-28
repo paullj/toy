@@ -350,31 +350,36 @@ fn project(gpa: std.mem.Allocator, io: Io, root: []const u8, files: []const [2][
 
 const add_src = "extern \"toyffi\" { fn toyffi_add(a: int, b: int) -> int }\nfn main() -> int { unsafe { toyffi_add(40, 2) } }\n";
 
-/// What the library errors say on the host, whose own system libraries a host build reads.
-const HostLibs = struct {
+/// What the library errors say for the test target, whose system libraries the build reads.
+const TargetLibs = struct {
     bad_file: []const u8,
     not_found: []const u8,
     not_found_note: []const u8,
     format_error: []const u8,
 };
 
-const multiarch = @tagName(@import("builtin").cpu.arch) ++ "-linux-gnu";
-
-const host_libs: ?HostLibs = switch (@import("builtin").os.tag) {
-    .macos => .{
-        .bad_file = "vendor/libbad.dylib",
-        .not_found = "/usr/local/lib, /usr/lib or the system library cache",
-        .not_found_note = "on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache",
-        .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.dylib': it is not a Mach-O file",
-    },
-    .linux => .{
-        .bad_file = "vendor/libbad.so",
-        .not_found = "/usr/local/lib, /usr/lib/" ++ multiarch ++ ", /lib/" ++ multiarch ++ ", /usr/lib or /lib",
-        .not_found_note = "on Linux toy looked for libtoy-no-such-lib.so; a library that is not on this machine is named by the file the loader looks for, such as libtoy-no-such-lib.so.1",
-        .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.so': it is not an ELF file",
-    },
-    else => null,
-};
+fn targetLibs() !TargetLibs {
+    const t = (try harness.config()).target;
+    return switch (t.os) {
+        .macos => .{
+            .bad_file = "vendor/libbad.dylib",
+            .not_found = "/usr/local/lib, /usr/lib or the system library cache",
+            .not_found_note = "on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache",
+            .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.dylib': it is not a Mach-O file",
+        },
+        .linux => switch (t.arch) {
+            inline else => |a| comptime blk: {
+                const multiarch = @tagName(a) ++ "-linux-gnu";
+                break :blk .{
+                    .bad_file = "vendor/libbad.so",
+                    .not_found = "/usr/local/lib, /usr/lib/" ++ multiarch ++ ", /lib/" ++ multiarch ++ ", /usr/lib64, /lib64, /usr/lib or /lib",
+                    .not_found_note = "on Linux toy looked for libtoy-no-such-lib.so; a library that is not on this machine is named by the file the loader looks for, such as libtoy-no-such-lib.so.1",
+                    .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.so': it is not an ELF file",
+                };
+            },
+        },
+    };
+}
 
 test "library errors: a bad -l is a coded usage error, a bad extern library a diagnostic at its block" {
     const gpa = std.testing.allocator;
@@ -382,7 +387,7 @@ test "library errors: a bad -l is a coded usage error, a bad extern library a di
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessHostRun(io);
-    const h = host_libs orelse return harness.runner.skip(io, "toy has no library rules for this host");
+    const h = try targetLibs();
     const root = ".toy-test-ffi-errors";
     defer Io.Dir.cwd().deleteTree(io, root) catch {};
     const w = try project(gpa, io, root, &.{
