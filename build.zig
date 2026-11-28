@@ -18,6 +18,9 @@ pub fn build(b: *std.Build) void {
     // `source_digest`, so `Cli.zig` reads it at comptime to gate the option's presence.
     const dev_inspect = b.option(bool, "dev-inspect", "Register the --emit lex|parse|ir pipeline-inspection flag (default: on in Debug)") orelse (optimize == .Debug);
     options.addOption(bool, "dev_inspect", dev_inspect);
+    // The installed test binaries take no --test-filter, so a filter is compiled in. A
+    // slow runner (Linux binaries through docker) then runs a suite in parts.
+    const test_filters = b.option([]const []const u8, "test-filter", "Build the test binaries with only the tests whose names contain this (repeatable)") orelse &.{};
 
     const mod = b.addModule("toy_compiler", .{
         .root_source_file = b.path("packages/compiler/src/root.zig"),
@@ -79,6 +82,7 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .name = "toy-test",
         .root_module = mod,
+        .filters = test_filters,
     });
 
     const run_mod_tests = b.addRunArtifact(mod_tests);
@@ -88,6 +92,7 @@ pub fn build(b: *std.Build) void {
     const exe_tests = b.addTest(.{
         .name = "toy-cli-test",
         .root_module = exe.root_module,
+        .filters = test_filters,
     });
 
     const run_exe_tests = b.addRunArtifact(exe_tests);
@@ -102,7 +107,7 @@ pub fn build(b: *std.Build) void {
     // immediately `wait`ed, so it is reaped before the test process exits; the pipe
     // reaches EOF and the runner does not block. `test-bin` installs the binaries so
     // they can also be run directly (`./zig-out/bin/toy-test`), handy for a
-    // `--test-filter` or a debugger.
+    // debugger; `-Dtest-filter` picks the tests they hold.
     const install_mod_tests = b.addInstallArtifact(mod_tests, .{});
     const test_bin_step = b.step("test-bin", "Install the test binaries, and the toy the integration tests drive, to run directly (e.g. ./zig-out/bin/toy-test)");
     test_bin_step.dependOn(&install_mod_tests.step);
@@ -111,21 +116,21 @@ pub fn build(b: *std.Build) void {
 
     // The C libraries the FFI corpus fixtures and integration tests link, built from
     // tests/corpora/language-features/ffi/clib into zig-out/test-lib for the host, and
-    // into zig-out/test-lib/<target> for each Linux target, so a test that builds for one
-    // (TOY_TEST_TARGET) finds that target's libraries. A test reaches them through
-    // `test_lib_dir`, the folder it passes as `-L`, or its subfolder.
+    // into zig-out/test-lib/<target> for each target toy builds for, so a test that builds
+    // for one (TOY_TEST_TARGET) finds that target's libraries, cross builds included. A
+    // test reaches them through `test_lib_dir`, the folder it passes as `-L`, or its
+    // subfolder.
     const test_lib_dir = b.getInstallPath(.{ .custom = "test-lib" }, "");
     const test_lib_step = b.step("test-lib", "Build the C libraries the FFI tests link into zig-out/test-lib");
     var test_lib_installs: std.ArrayList(*std.Build.Step) = .empty;
-    const linux_targets = [_]struct { name: []const u8, query: std.Target.Query }{
+    const toy_targets = [_]struct { name: []const u8, query: std.Target.Query }{
+        .{ .name = "aarch64-macos", .query = .{ .cpu_arch = .aarch64, .os_tag = .macos } },
         .{ .name = "aarch64-linux", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } },
         .{ .name = "x86_64-linux", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } },
     };
-    const lib_builds = [_]struct { dest: []const u8, target: std.Build.ResolvedTarget }{
-        .{ .dest = "test-lib", .target = target },
-        .{ .dest = "test-lib/" ++ linux_targets[0].name, .target = b.resolveTargetQuery(linux_targets[0].query) },
-        .{ .dest = "test-lib/" ++ linux_targets[1].name, .target = b.resolveTargetQuery(linux_targets[1].query) },
-    };
+    var lib_builds: [1 + toy_targets.len]struct { dest: []const u8, target: std.Build.ResolvedTarget } = undefined;
+    lib_builds[0] = .{ .dest = "test-lib", .target = target };
+    for (toy_targets, lib_builds[1..]) |t, *lb| lb.* = .{ .dest = b.fmt("test-lib/{s}", .{t.name}), .target = b.resolveTargetQuery(t.query) };
     for (lib_builds) |lb| for ([_][]const u8{ "toyffi", "toyffi2" }) |name| {
         const lib = b.addLibrary(.{
             .name = name,
@@ -184,6 +189,7 @@ pub fn build(b: *std.Build) void {
     const integration_tests = b.addTest(.{
         .name = "toy-integration-test",
         .root_module = integration_mod,
+        .filters = test_filters,
     });
     const run_integration = b.addRunArtifact(integration_tests);
     run_integration.step.dependOn(&install_exe.step);
@@ -204,19 +210,26 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "toy_compiler", .module = mod }},
         }),
+        .filters = test_filters,
     });
     corpus_tests.root_module.addOptions("runner_options", runner_options);
     const run_corpus = b.addRunArtifact(corpus_tests);
     for (test_lib_installs.items) |st| run_corpus.step.dependOn(st);
     test_step.dependOn(&run_corpus.step);
-    test_bin_step.dependOn(&b.addInstallArtifact(corpus_tests, .{}).step);
+    const install_corpus = b.addInstallArtifact(corpus_tests, .{});
+    test_bin_step.dependOn(&install_corpus.step);
+    // CI's corpus jobs build binaries on one machine and run them on another, and need
+    // only this harness and the libraries the binaries link.
+    const corpus_bin_step = b.step("corpus-bin", "Install toy-corpus-test and the FFI test libraries");
+    corpus_bin_step.dependOn(&install_corpus.step);
+    for (test_lib_installs.items) |st| corpus_bin_step.dependOn(st);
 
     // The language-server tests (transport framing, document store, diagnostic mapping,
     // and the in-process end-to-end JSON-RPC gate) live in the lsp module; give them their
     // own artifact wired into both `test` and `test-bin`. The e2e/mapping tests read the
     // diagnostics corpus + write a scratch file relative to cwd, which is the build root
     // for a `zig build` run step, so those paths resolve.
-    const lsp_tests = b.addTest(.{ .name = "toy-lsp-test", .root_module = lsp_mod });
+    const lsp_tests = b.addTest(.{ .name = "toy-lsp-test", .root_module = lsp_mod, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(lsp_tests).step);
     test_bin_step.dependOn(&b.addInstallArtifact(lsp_tests, .{}).step);
 

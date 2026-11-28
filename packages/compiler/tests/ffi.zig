@@ -350,33 +350,65 @@ fn project(gpa: std.mem.Allocator, io: Io, root: []const u8, files: []const [2][
 
 const add_src = "extern \"toyffi\" { fn toyffi_add(a: int, b: int) -> int }\nfn main() -> int { unsafe { toyffi_add(40, 2) } }\n";
 
+/// What the library errors say on the host, whose own system libraries a host build reads.
+const HostLibs = struct {
+    bad_file: []const u8,
+    not_found: []const u8,
+    not_found_note: []const u8,
+    format_error: []const u8,
+};
+
+const multiarch = @tagName(@import("builtin").cpu.arch) ++ "-linux-gnu";
+
+const host_libs: ?HostLibs = switch (@import("builtin").os.tag) {
+    .macos => .{
+        .bad_file = "vendor/libbad.dylib",
+        .not_found = "/usr/local/lib, /usr/lib or the system library cache",
+        .not_found_note = "on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache",
+        .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.dylib': it is not a Mach-O file",
+    },
+    .linux => .{
+        .bad_file = "vendor/libbad.so",
+        .not_found = "/usr/local/lib, /usr/lib/" ++ multiarch ++ ", /lib/" ++ multiarch ++ ", /usr/lib or /lib",
+        .not_found_note = "on Linux toy looked for libtoy-no-such-lib.so; a library that is not on this machine is named by the file the loader looks for, such as libtoy-no-such-lib.so.1",
+        .format_error = "error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.so': it is not an ELF file",
+    },
+    else => null,
+};
+
 test "library errors: a bad -l is a coded usage error, a bad extern library a diagnostic at its block" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessHostRun(io);
-    if (@import("builtin").os.tag != .macos) return harness.runner.skip(io, "the messages name macOS's libraries");
+    const h = host_libs orelse return harness.runner.skip(io, "toy has no library rules for this host");
     const root = ".toy-test-ffi-errors";
     defer Io.Dir.cwd().deleteTree(io, root) catch {};
     const w = try project(gpa, io, root, &.{
         .{ "main.toy", add_src },
         .{ "missing.toy", "extern \"toy-no-such-lib\" { fn f() -> int }\nfn main() -> int { unsafe { f() } }\n" },
-        .{ "vendor/libbad.dylib", "not a library\n" },
+        .{ h.bad_file, "not a library\n" },
         .{ "vendor/libarc.a", "!<arch>\n" },
     });
     defer gpa.free(w);
 
+    const usage_not_found = try std.fmt.allocPrint(gpa, "{s} (-l toy-no-such-lib)\nnote: {s}\n", .{ h.not_found, h.not_found_note });
+    defer gpa.free(usage_not_found);
+    const block_note = try std.fmt.allocPrint(gpa, "\n  = note: {s}\n1 error(s)", .{h.not_found_note});
+    defer gpa.free(block_note);
+    const ndjson_note = try std.fmt.allocPrint(gpa, "\"notes\":[\"{s}\"]}}", .{h.not_found_note});
+    defer gpa.free(ndjson_note);
     inline for (.{ "build", "check" }) |verb| {
-        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-l", "toy-no-such-lib" }, 2, .err, &.{ "error[R0016]: library 'toy-no-such-lib' not found in ", "/usr/local/lib, /usr/lib or the system library cache (-l toy-no-such-lib)\nnote: on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache\n" });
+        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-l", "toy-no-such-lib" }, 2, .err, &.{ "error[R0016]: library 'toy-no-such-lib' not found in ", usage_not_found });
         try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-lfoo.a" }, 2, .err, &.{"error[R0015]: library 'foo.a' is a static library; toy links only shared libraries (-l foo.a)"});
         try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-L", "vendor", "-l", "arc" }, 2, .err, &.{"error[R0015]: library 'arc' is only a static library ('vendor/libarc.a'); toy links only shared libraries"});
-        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-L", "vendor", "-l", "bad" }, 2, .err, &.{"error[R0017]: library 'bad' cannot be linked: 'vendor/libbad.dylib': it is not a Mach-O file"});
+        try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", try libDir(), "-L", "vendor", "-l", "bad" }, 2, .err, &.{h.format_error});
         try expectToy(gpa, io, w, &.{ verb, "main.toy", "-L", "no-such-dir" }, 2, .err, &.{"invalid value 'no-such-dir' for -L (a directory)"});
-        try expectToy(gpa, io, w, &.{ verb, "missing.toy" }, 1, .out, &.{ "error[R0016]: library 'toy-no-such-lib' not found", "missing.toy:1:8", "\n  = note: on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache\n1 error(s)" });
+        try expectToy(gpa, io, w, &.{ verb, "missing.toy" }, 1, .out, &.{ "error[R0016]: library 'toy-no-such-lib' not found", "missing.toy:1:8", block_note });
         try expectToy(gpa, io, w, &.{ verb, "main.toy" }, 1, .out, &.{"error[R0016]: library 'toyffi' not found"});
     }
-    try expectToy(gpa, io, w, &.{ "check", "--format", "ndjson", "missing.toy" }, 1, .out, &.{"\"notes\":[\"on macOS toy looked for libtoy-no-such-lib.dylib, and the system library cache is the dyld shared cache\"]}"});
+    try expectToy(gpa, io, w, &.{ "check", "--format", "ndjson", "missing.toy" }, 1, .out, &.{ndjson_note});
     try expectToy(gpa, io, w, &.{ "check", "main.toy", "-L", try libDir(), "-l", "toyffi2" }, 0, .out, &.{});
     try expectToy(gpa, io, w, &.{ "run", "main.toy", "-L", try libDir(), "-o", "p0" }, 42, .out, &.{"p0 exited with code 42"});
 }

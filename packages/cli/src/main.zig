@@ -1228,6 +1228,14 @@ fn emitIr(
 /// `permissions` is subject to the process umask, so we also `setPermissions`
 /// explicitly afterwards to guarantee the executable bits land.
 fn writeExecutable(io: Io, path: []const u8, image: []const u8) !void {
+    // A path ending in a separator names no file, and Linux and macOS fail to open one
+    // with different errors, so the error comes from what the path names without it.
+    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) {
+        const named = std.mem.trimEnd(u8, path, std.fs.path.sep_str);
+        if (named.len == 0) return error.IsDir;
+        const st = try Io.Dir.cwd().statFile(io, named, .{});
+        return if (st.kind == .directory) error.IsDir else error.NotDir;
+    }
     const exec_perms: Io.File.Permissions = .fromMode(0o755);
     var file = try Io.Dir.cwd().createFile(io, path, .{ .permissions = exec_perms });
     defer file.close(io);

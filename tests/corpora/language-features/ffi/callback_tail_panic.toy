@@ -1,0 +1,20 @@
+# expect: exit 1
+# expect: stderr "panic in a tail-called callback"
+# expect: stderr " main\n"
+# libdir: "@harness"
+# A backtrace from a callback C calls in tail position, with no C frame left between the
+# callback's adapter and the toy call into C, still ends at main.
+import std/ffi
+
+extern "toyffi" {
+    fn toyffi_cb_str(cb: fn(cstr) -> cstr) -> cstr
+}
+
+fn boom(_s: cstr) -> cstr {
+    panic("panic in a tail-called callback")
+}
+
+fn main() -> int {
+    unsafe { toyffi_cb_str(boom) }
+    return 0
+}

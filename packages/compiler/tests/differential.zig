@@ -500,9 +500,9 @@ test "sibling protocol reusing eq/cmp: check is clean (in-process, always-on)" {
 
 test "sibling protocol reusing eq/cmp: build+run yields the derive result (exit 111), not a codegen abort" {
     // The end-to-end guard for the check/lower divergence: `check` accepted these, so a
-    // name-selected witness would `.ambiguous` in lower and abort `build`. Needs macOS
-    // codegen; skips cleanly otherwise (the in-process check above is
-    // the always-on guard).
+    // name-selected witness would `.ambiguous` in lower and abort `build`. Needs `toy run`
+    // on the host; skips cleanly otherwise (the in-process check above is the always-on
+    // guard).
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();

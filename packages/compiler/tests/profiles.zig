@@ -24,11 +24,18 @@ fn toyIn(gpa: std.mem.Allocator, io: Io, cwd_abs: ?[]const u8, args: []const []c
     return harness.toyIn(gpa, io, cwd_abs, args);
 }
 
-/// A macOS tool (codesign, atos, lldb) run over a binary, or null when the host lacks it
-/// or the binary is not one this host runs.
+/// A macOS tool (codesign, atos, dwarfdump, lldb) run over a Mach-O binary, or null when
+/// the binary is not one this macOS host runs, or the host lacks the tool.
 fn hostTool(gpa: std.mem.Allocator, io: Io, argv: []const []const u8) !?Out {
-    if ((try harness.config()).runner != .native) return null;
+    if (!try macHostRuns()) return null;
     return harness.runTool(gpa, io, null, argv);
+}
+
+/// Whether the test binaries are Mach-O ones this host runs, so a missing macOS tool is the
+/// host's fault rather than the target's.
+fn macHostRuns() !bool {
+    const c = try harness.config();
+    return c.runner == .native and c.target.os == .macos;
 }
 
 fn freeOut(gpa: std.mem.Allocator, o: Out) void {
@@ -167,14 +174,23 @@ test "profiles: core/target reads the target and the profile the build names (#3
         \\fn main() -> int { return target_selftest.selftest() }
         \\
     ;
-    // os macos (1), arch aarch64 (1), then the profile: debug 1, release 2. One cache
-    // serves every build, so a stale entry would show as the other profile's digit.
+    // The os (macos 1, linux 2) and arch (aarch64 1, x86_64 2) digits, then the profile:
+    // debug 1, release 2. One cache serves every build, so a stale entry would show as the
+    // other profile's digit.
+    const t = (try harness.config()).target;
+    const os_arch: u8 = @as(u8, switch (t.os) {
+        .macos => 1,
+        .linux => 2,
+    }) * 100 + @as(u8, switch (t.arch) {
+        .aarch64 => 1,
+        .x86_64 => 2,
+    }) * 10;
     const cases = [_]struct { flags: []const []const u8, want: u8 }{
-        .{ .flags = &.{}, .want = 111 },
-        .{ .flags = &.{"--release"}, .want = 112 },
-        .{ .flags = &.{ "--profile", "debug", "-O1" }, .want = 111 },
-        .{ .flags = &.{ "--profile", "release", "-O0" }, .want = 112 },
-        .{ .flags = &.{}, .want = 111 },
+        .{ .flags = &.{}, .want = os_arch + 1 },
+        .{ .flags = &.{"--release"}, .want = os_arch + 2 },
+        .{ .flags = &.{ "--profile", "debug", "-O1" }, .want = os_arch + 1 },
+        .{ .flags = &.{ "--profile", "release", "-O0" }, .want = os_arch + 2 },
+        .{ .flags = &.{}, .want = os_arch + 1 },
     };
     for (cases, 0..) |c, i| {
         const sub = try std.fmt.allocPrint(gpa, "{s}/{d}", .{ dir, i });
@@ -503,7 +519,10 @@ test "profiles: a debug build lists its functions in its symbol table and to lld
             continue;
         }
         var sq_addr: ?u64 = null;
-        for ([_][]const u8{ "_main", "_main.apply", "_util.sq", "_util.ident$int", "_main$l0" }) |want| {
+        for ([_][]const u8{ "main", "main.apply", "util.sq", "util.ident$int", "main$l0" }) |name| {
+            // Mach-O prefixes a C-level name with `_`; ELF writes it as given.
+            const want = if ((try harness.config()).target.os == .macos) try std.fmt.allocPrint(gpa, "_{s}", .{name}) else try gpa.dupe(u8, name);
+            defer gpa.free(want);
             const sym = for (syms) |sym| {
                 if (std.mem.eql(u8, sym.name, want)) break sym;
             } else {
@@ -512,7 +531,7 @@ test "profiles: a debug build lists its functions in its symbol table and to lld
             };
             // Local text symbols, as `nm` shows with `t`.
             try testing.expect(sym.defined and !sym.external);
-            if (std.mem.eql(u8, want, "_util.sq")) sq_addr = sym.addr;
+            if (std.mem.eql(u8, name, "util.sq")) sq_addr = sym.addr;
         }
 
         // Crash reports symbolicate as atos does, from the same table.
@@ -538,7 +557,7 @@ test "profiles: a debug build lists its functions in its symbol table and to lld
         errdefer std.debug.print("lldb:\n{s}{s}\n", .{ lldb.out, lldb.err });
         try testing.expect(std.mem.indexOf(u8, lldb.out, "prog`util.sq") != null);
     }
-    if (lldb_broken) return harness.runner.skip(io, "no working lldb on this host; every other check ran");
+    if (lldb_broken and try macHostRuns()) return harness.runner.skip(io, "no working lldb on this host; every other check ran");
 }
 
 /// The profiles debug info is checked under: debug at its own -O0 and at -O1 (`-O` stays
@@ -692,7 +711,7 @@ test "profiles: a debug build maps code to toy lines in DWARF, release carries n
         try testing.expect(std.mem.indexOf(u8, lldb.out, "util.toy:3") != null);
         try testing.expect(std.mem.indexOf(u8, lldb.out, "main.toy:4") != null);
     }
-    if (lldb_broken) return harness.runner.skip(io, "no working lldb on this host; every other check ran");
+    if (lldb_broken and try macHostRuns()) return harness.runner.skip(io, "no working lldb on this host; every other check ran");
 }
 
 const branch_prog =

@@ -10,13 +10,19 @@ concurrency:
   # The newest run deploys Pages too, so an older main run is safe to cancel.
   cancel-in-progress: true
 
-# The backend emits only arm64 macOS Mach-O executables so far, so a job that builds
-# and runs toy programs (the full Zig suite, the cache and opt gates, GC stress, the
-# differential fuzzer) needs an Apple-Silicon macOS runner. Everything else runs on
-# Linux, which costs a tenth as much and queues faster: fmt and the release build, the
-# front-end fuzzer, the bench script tests and the docs site (its editors use the wasm
-# language server, never a native toy). On Linux the suite still runs, and every test
-# that builds and runs a program skips with its reason (tests/runner.zig).
+# The run matrix (#333): ubuntu-latest cross-builds every runnable corpus program, plain
+# and under GC stress, for each target toy emits into an artifact; the runner of each
+# target (macos-15 for aarch64-macos, ubuntu-24.04-arm for aarch64-linux) downloads and
+# runs it; and one job compares every target's exit codes and stdout line for line.
+# A job that builds and runs toy programs itself (the full Zig suite, the cache and opt
+# gates, the differential fuzzer) runs on each of those runners too, as toy also runs
+# there. On Linux TOY_TEST_TARGET names the runner's target, so every build passes
+# --target, and the binaries run natively (tests/runner.zig). The x86_64 Linux host runs the suite too:
+# toy builds and runs there, and every test that would run an x86_64 binary skips with
+# its reason until toy emits one. Everything else runs on ubuntu-latest, which costs a
+# tenth of a macOS runner and queues faster: fmt and the release build, the front-end
+# fuzzer, the bench script tests and the docs site (its editors use the wasm language
+# server, never a native toy).
 # Tools come from mise (pinned in mise.toml).
 jobs:
   # A push that only records bench history needs the site rebuilt, not the Zig suite.
@@ -62,9 +68,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # On Linux the integration and corpus suites skip the binaries they would run.
-        os: [macos-15, ubuntu-latest]
+        include:
+          # Unset, the tests build for the host as a user does.
+          - os: macos-15
+            target: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux
+          # An x86_64 host: the suite runs, and the binaries it would run skip.
+          - os: ubuntu-latest
+            target: ""
     runs-on: ${{ matrix.os }}
+    env:
+      TOY_TEST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -86,8 +101,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Runs built binaries, so macOS only until toy emits Linux code.
-        os: [macos-15]
+        # Runs built binaries, each runner its own: the scripts build for the host.
+        os: [macos-15, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -120,28 +135,104 @@ jobs:
       - name: Bench generator snapshots
         run: bash bench/fixture-check.sh
 
-  gc-stress:
+  corpus-build:
     needs: changes
-    if: needs.changes.outputs.gc == 'true'
-    name: GC stress corpus (${{ matrix.os }})
+    if: needs.changes.outputs.code == 'true'
+    name: Cross-build corpus (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        # Runs built binaries, so macOS only until toy emits Linux code.
-        os: [macos-15]
-    runs-on: ${{ matrix.os }}
+        target: [aarch64-macos, aarch64-linux]
+    runs-on: ubuntu-latest
+    env:
+      TOY_TEST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
       - uses: actions/cache@v6
         with:
           path: .zig-cache
-          key: zig-cache-gc-stress-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
-          restore-keys: zig-cache-gc-stress-${{ runner.os }}-${{ runner.arch }}-
-      # Every corpus program built with --gc-stress (a collection before each allocation)
-      # at -O0 and -O1 must still meet its # expect: lines.
-      - name: GC stress corpus
-        run: mise run test:gc-stress
+          key: zig-cache-corpus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
+          restore-keys: zig-cache-corpus-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build the corpus harness
+        run: zig build corpus-bin
+      # Builds and checks every fixture, writes each runnable one's binary and runs none.
+      - name: Cross-build the corpus
+        run: TOY_CORPUS_OUT=corpus ./zig-out/bin/toy-corpus-test
+      # The GC stress corpus is slow, so a PR builds it only when it touches what roots,
+      # layouts or the collector come from (see the changes job).
+      - name: Cross-build the GC stress corpus
+        if: needs.changes.outputs.gc == 'true'
+        run: TOY_GC_STRESS=1 TOY_CORPUS_OUT=corpus-gc ./zig-out/bin/toy-corpus-test
+      # tar keeps the executable bits, which an artifact's zip drops.
+      - name: Pack
+        run: if [ -d corpus-gc ]; then tar -cf corpus.tar corpus corpus-gc; else tar -cf corpus.tar corpus; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: corpus-${{ matrix.target }}
+          path: corpus.tar
+          retention-days: 3
+
+  corpus-run:
+    needs: [changes, corpus-build]
+    name: Run corpus (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-macos
+            os: macos-15
+          - target: aarch64-linux
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TOY_TEST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      - uses: actions/cache@v6
+        with:
+          path: .zig-cache
+          key: zig-cache-corpus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
+          restore-keys: zig-cache-corpus-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/download-artifact@v8
+        with:
+          name: corpus-${{ matrix.target }}
+      - name: Unpack
+        run: tar -xf corpus.tar
+      # The harness reads each fixture's expectations; the binaries load the FFI test
+      # libraries built here.
+      - name: Build the corpus harness
+        run: zig build corpus-bin
+      - name: Run the corpus
+        run: TOY_CORPUS_IN=corpus TOY_CORPUS_RESULTS=results.txt ./zig-out/bin/toy-corpus-test
+      - name: Run the GC stress corpus
+        if: needs.changes.outputs.gc == 'true'
+        run: TOY_GC_STRESS=1 TOY_CORPUS_IN=corpus-gc TOY_CORPUS_RESULTS=results-gc.txt ./zig-out/bin/toy-corpus-test
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.target }}
+          path: results*.txt
+          retention-days: 3
+
+  # Every target's runs must agree with aarch64-macos's: exit code (or signal) and stdout.
+  corpus-compare:
+    needs: corpus-run
+    name: Compare corpus runs across targets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+      - name: Compare
+        run: |
+          for f in results.txt results-gc.txt; do
+            [ -f "results-aarch64-macos/$f" ] || continue
+            for t in results-*/; do
+              diff "results-aarch64-macos/$f" "$t$f"
+            done
+          done
 
   fuzz-frontend:
     needs: changes
@@ -173,9 +264,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Runs built binaries, so macOS only until toy emits Linux code.
-        os: [macos-15]
+        # Runs built binaries: one runner per target toy emits.
+        include:
+          # Unset, the tests build for the host as a user does.
+          - os: macos-15
+            target: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux
     runs-on: ${{ matrix.os }}
+    env:
+      TOY_TEST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -255,7 +353,7 @@ jobs:
     # Skipped Zig jobs (a history-only push) must not block the deploy; failed ones must.
     # A cancelled site job counts as neither, but leaves no Pages artifact to deploy.
     if: ${{ !cancelled() && !failure() && needs.site.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [changes, test, gates, bench-scripts, gc-stress, fuzz-frontend, fuzz, lint, site]
+    needs: [changes, test, gates, bench-scripts, corpus-build, corpus-run, corpus-compare, fuzz-frontend, fuzz, lint, site]
     runs-on: ubuntu-latest
     permissions:
       actions: read

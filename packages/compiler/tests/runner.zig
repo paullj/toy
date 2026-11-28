@@ -7,6 +7,7 @@
 //! or a target toy cannot emit yet, is a skip that names why, never a failure.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const toyc = @import("toy_compiler");
 pub const Target = toyc.Target;
@@ -135,9 +136,15 @@ pub const RunOptions = struct {
     stdout_limit: Io.Limit = .limited(1 << 22),
     stderr_limit: Io.Limit = .limited(1 << 22),
     timeout: Io.Timeout = .none,
-    /// The stack limit the program starts with, in KiB; the runner's own when null.
+    /// The stack limit the program starts with, in KiB; the system's default when null.
     stack_kib: ?u32 = null,
 };
+
+/// The stack limit a Linux kernel gives a process, which a native run on Linux restores:
+/// a Zig program raises its own soft limit at start to the stack size its ELF asks for,
+/// so a test binary's children would inherit 16 MiB rather than what a shell gives them.
+/// macOS leaves the limit alone, and a container starts from docker's default.
+const linux_default_stack_kib = 8192;
 
 /// Run a built binary through `r`, both output streams captured (caller frees them).
 /// Under `zig build test` the test binary's stdio is the build runner's protocol pipe, so
@@ -145,7 +152,7 @@ pub const RunOptions = struct {
 pub fn run(r: Runner, gpa: std.mem.Allocator, io: Io, o: RunOptions) !std.process.RunResult {
     switch (r) {
         .native => {
-            const kib = o.stack_kib orelse return spawnCapture(gpa, io, o.argv, o.cwd, o.environ_map, o);
+            const kib = o.stack_kib orelse if (builtin.os.tag == .linux) linux_default_stack_kib else return spawnCapture(gpa, io, o.argv, o.cwd, o.environ_map, o);
             // The limit is set in a shell that then becomes the program, as `ulimit` only
             // changes the process it runs in.
             const script = try std.fmt.allocPrint(gpa, "ulimit -s {d} && exec \"$0\" \"$@\"", .{kib});
@@ -236,15 +243,37 @@ fn parseStatus(line: []const u8) ?std.process.Child.Term {
     return null;
 }
 
+/// Held exclusively while a test writes an executable and shared while one starts a
+/// process. A fork copies every open fd until its exec, so on Linux a program forked by
+/// one thread while another still has a fresh binary open for writing makes that
+/// binary's exec fail (ETXTBSY). `std.process.spawn` returns once the child has exec'd.
+var exec_lock: Io.RwLock = .init;
+
+/// Write `bytes` to `path` as an executable a test then runs, apart from any spawn.
+pub fn writeExecutable(io: Io, path: []const u8, bytes: []const u8) !void {
+    exec_lock.lockUncancelable(io);
+    defer exec_lock.unlock(io);
+    const perms: Io.File.Permissions = .fromMode(0o755);
+    var f = try Io.Dir.cwd().createFile(io, path, .{ .permissions = perms });
+    defer f.close(io);
+    try f.writeStreamingAll(io, bytes);
+    try f.setPermissions(io, perms);
+}
+
 fn spawnCapture(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, cwd: ?[]const u8, env: ?*const std.process.Environ.Map, o: RunOptions) !std.process.RunResult {
-    var child = try std.process.spawn(io, .{
+    exec_lock.lockSharedUncancelable(io);
+    var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = if (cwd) |c| .{ .path = c } else .inherit,
         .environ_map = env,
         .stdin = if (o.stdin != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-    });
+    }) catch |err| {
+        exec_lock.unlockShared(io);
+        return err;
+    };
+    exec_lock.unlockShared(io);
     defer child.kill(io);
     if (o.stdin) |bytes| {
         // A program that exits without reading its input closes the pipe first; that is
@@ -413,6 +442,13 @@ fn expectScriptRuns(gpa: std.mem.Allocator, io: Io, r: Runner, comptime dir: []c
     defer gpa.free(big.stdout);
     defer gpa.free(big.stderr);
     try testing.expectEqualStrings("32768\n", big.stdout);
+    // Unasked, a Linux program gets the kernel's default, not the test binary's raised one.
+    if (r == .docker or builtin.os.tag == .linux) {
+        const dflt = try run(r, gpa, io, .{ .argv = &.{stack} });
+        defer gpa.free(dflt.stdout);
+        defer gpa.free(dflt.stderr);
+        try testing.expectEqualStrings("8192\n", dflt.stdout);
+    }
 
     // A program's own exit code is never read as a signal or a runner failure, and a
     // program that kills itself dies by that signal.

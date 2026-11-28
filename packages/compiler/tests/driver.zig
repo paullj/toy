@@ -1573,6 +1573,8 @@ test "build -o into a missing directory or onto a directory is one error line, n
         .{ .verb = "build", .o = "/", .line = "error: cannot write '/': it is a directory\n" },
         .{ .verb = "build", .o = dir_name ++ "/nodir/", .line = "error: cannot write '" ++ dir_name ++ "/nodir/': no such file or directory\n" },
         .{ .verb = "build", .o = "", .line = "error: cannot write '': no such file or directory\n" },
+        .{ .verb = "build", .o = path ++ "/", .line = "error: cannot write '" ++ path ++ "/': a parent of it is not a directory\n" },
+        .{ .verb = "build", .o = dir_name ++ "/", .line = "error: cannot write '" ++ dir_name ++ "/': it is a directory\n" },
     };
     for (cases) |c| {
         const r = try spawnToyBoth(gpa, io, &.{ c.verb, path, "-o", c.o });
