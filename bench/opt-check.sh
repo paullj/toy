@@ -117,8 +117,12 @@ while IFS= read -r src; do
   run_args=(); run_env=()
   while IFS= read -r -d '' w; do run_args+=("$w"); done < <(directive args "$src")
   while IFS= read -r kv; do run_env+=("$kv"); done < <(grep -E '^# env:' "$src" | sed -E 's/^# env:[[:space:]]*//')
-  o0="$(limit 30 env -i ${run_env[@]+"${run_env[@]}"} "$b0" ${run_args[@]+"${run_args[@]}"} < "$work/stdin")"; r0=$?
-  o1="$(limit 30 env -i ${run_env[@]+"${run_env[@]}"} "$b1" ${run_args[@]+"${run_args[@]}"} < "$work/stdin")"; r1=$?
+  # The stack limit a shell gives a program by default (8 MiB), as the corpus harness
+  # restores it (tests/runner.zig): a fixture such as frames/stack_overflow_frame.toy
+  # overflows that stack, and a CI runner's shell can start with more (16 MiB on
+  # GitHub's arm64 runners), where its -O1 frames fit and its -O0 ones do not.
+  o0="$(ulimit -S -s 8192 2>/dev/null; limit 30 env -i ${run_env[@]+"${run_env[@]}"} "$b0" ${run_args[@]+"${run_args[@]}"} < "$work/stdin")"; r0=$?
+  o1="$(ulimit -S -s 8192 2>/dev/null; limit 30 env -i ${run_env[@]+"${run_env[@]}"} "$b1" ${run_args[@]+"${run_args[@]}"} < "$work/stdin")"; r1=$?
 
   ok=1
   # #expect under -O0 FIRST (independent oracle).
