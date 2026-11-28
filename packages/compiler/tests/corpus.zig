@@ -28,8 +28,11 @@
 //!   only the `# env: K=V` variables, and its worker's scratch dir as cwd. Each
 //!   `# include: "<dir>"` adds an extra import root (the CLI's `-I`), relative to the
 //!   fixture's folder. Each `# libdir: "<dir>"` adds a library folder (the CLI's `-L`),
-//!   relative to the fixture's folder; `"@harness"` is zig-out/test-lib, where
-//!   build.zig puts the C libraries built from `ffi/clib`. The build+run is the same
+//!   relative to the fixture's folder; `"@harness"` is zig-out/test-lib (or its
+//!   subfolder for the test target), where build.zig puts the C libraries built from
+//!   `ffi/clib`. `# host: <os>` (or `any`) keeps a fixture (of either mode) to a host of
+//!   that OS building for itself, and `# target: <triple>` checks a `.diagnostics` fixture for
+//!   another target (see `Pins`). The build+run is the same
 //!   in-process path the real `toy build` uses (`Graph.discover` -> `resolveGraph`
 //!   -> `checkGraph` -> `lowerGraphProgram` -> `buildImage`), so it follows imports
 //!   and multi-file module graphs. Codegen+exec is gated on macOS/aarch64; off that
@@ -62,7 +65,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const toyc = @import("toy_compiler");
-const test_options = @import("test_options");
 
 const Driver = toyc.Driver;
 const Graph = toyc.Graph;
@@ -155,8 +157,9 @@ fn collectDiags(
     io: Io,
     cache: Cache,
     path: []const u8,
+    target: toyc.Target,
 ) !std.ArrayList(Emitted) {
-    var graph = try Graph.discover(gpa, io, cache, Driver.default_target, path, .{});
+    var graph = try Graph.discover(gpa, io, cache, target, path, .{});
     defer graph.deinit(gpa);
     const entry = graph.entry();
 
@@ -220,24 +223,15 @@ fn collectDiags(
         var res = try ResolveGraph.resolveGraph(gpa, &graph);
         defer res.deinit(gpa);
         try push.go(res.diags);
-        // As in `toy check`, a target whose libraries toy cannot read yet has no resolver,
-        // and its library checks wait for the build.
-        const resolver = toyc.LibResolver.of(Driver.default_target);
+        var libs = try toyc.Libraries.collect(gpa, io, &graph, .{}, toyc.LibResolver.of(target));
+        defer libs.deinit();
         if (countErr(res.diags) == 0) {
             var tc = try TypecheckGraph.checkGraph(gpa, &graph, &res, io, 0);
             defer tc.deinit(gpa);
             try push.go(tc.diags);
-            if (resolver) |r| {
-                var libs = try toyc.Libraries.collect(gpa, io, &graph, .{}, r);
-                defer libs.deinit();
-                try push.go(libs.diags);
-                if (countErr(tc.diags) == 0) try push.go(try libs.unexportedCalls(io, &graph, &tc));
-            }
-        } else if (resolver) |r| {
-            var libs = try toyc.Libraries.collect(gpa, io, &graph, .{}, r);
-            defer libs.deinit();
             try push.go(libs.diags);
-        }
+            if (countErr(tc.diags) == 0) try push.go(try libs.unexportedCalls(io, &graph, &tc));
+        } else try push.go(libs.diags);
     }
     if (push.bad_spans > 0) return error.SpanInvariant;
     if (push.foreign > 0) return error.ImportedModuleDiagnostic;
@@ -378,24 +372,52 @@ fn checkFixture(
         return try std.fmt.allocPrint(gpa, "{s}: fixture has no #~ ERROR or #~ WARN annotations", .{path});
     }
 
-    if (toyc.LibResolver.of(Driver.default_target) == null) for (anns.items) |a| {
-        if (libraryCode(a.code)) {
-            std.debug.print("corpus: {s} skipped: its {s} needs a reader of {s} libraries\n", .{ path, a.code, Driver.default_target.name() });
-            return null;
-        }
-    };
+    const pins = try parsePins(source);
+    if (pins.skips(Driver.default_target)) |why| {
+        runner.note(io, "corpus: {s} skipped: {s}\n", .{ path, why });
+        return null;
+    }
 
-    var emitted = try collectDiags(gpa, io, cache, path);
+    var emitted = try collectDiags(gpa, io, cache, path, pins.target orelse Driver.default_target);
     defer freeEmitted(gpa, &emitted);
 
     return matchExhaustive(gpa, path, anns.items, emitted.items);
 }
 
-/// A code only the library checks report, which wait for the build on a target with no
-/// library reader.
-fn libraryCode(code: []const u8) bool {
-    const c = toyc.diagnostics.codes.fromStr(code) orelse return false;
-    return std.mem.indexOfScalar(toyc.diagnostics.codes.Code, &toyc.Libraries.library_codes, c) != null;
+/// The directives that pin what a fixture is checked for. `# target: <triple>` (a
+/// `.diagnostics` fixture) checks it for that target rather than the host's, which suits
+/// a check that reads nothing from disk, such as the cross-build library rules.
+/// `# host: <os>` keeps a fixture to a host of that OS building for itself: its
+/// expectations name that OS's system libraries, which only such a host has on disk.
+/// `# host: any` keeps it to a build for the host, of any OS: it checks the system C
+/// library's exports, which a cross build cannot read.
+const Pins = struct {
+    target: ?toyc.Target = null,
+    /// The OS the host must have, or null for any.
+    host: ?struct { os: ?toyc.Target.Os } = null,
+
+    /// Why the fixture does not run when built for `target`, or null when it runs.
+    fn skips(p: Pins, target: toyc.Target) ?[]const u8 {
+        const pin = p.host orelse return null;
+        const h = toyc.Target.host orelse return "its # host: is not this machine";
+        if (pin.os) |os| if (h.os != os) return "its # host: is not this machine's OS";
+        if (!h.eql(target)) return "its # host: needs a build for this machine";
+        return null;
+    }
+};
+
+fn parsePins(source: []const u8) !Pins {
+    var p: Pins = .{};
+    var it = std.mem.splitScalar(u8, source, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "# target:")) {
+            p.target = toyc.Target.parse(std.mem.trim(u8, line["# target:".len..], " \t\r")) catch return error.BadTargetDirective;
+        } else if (std.mem.startsWith(u8, line, "# host:")) {
+            const v = std.mem.trim(u8, line["# host:".len..], " \t\r");
+            p.host = .{ .os = if (std.mem.eql(u8, v, "any")) null else std.meta.stringToEnum(toyc.Target.Os, v) orelse return error.BadHostDirective };
+        }
+    }
+    return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -734,15 +756,13 @@ fn compileAndRun(
     }
     for (e.libdir.items) |d| {
         const dir = if (std.mem.eql(u8, d, "@harness"))
-            try gpa.dupe(u8, test_options.test_lib_dir)
+            try gpa.dupe(u8, run_cfg.libDir())
         else
             try relDir(gpa, io, entry, d);
         errdefer gpa.free(dir);
         try libdirs.append(gpa, dir);
     }
-    // No resolver reads the target's libraries yet (ELF's is #435): nothing can link.
-    const resolver = toyc.LibResolver.of(target) orelse return .skipped_exec;
-    var libs = try toyc.Libraries.collect(gpa, io, &graph, .{ .dirs = libdirs.items }, resolver);
+    var libs = try toyc.Libraries.collect(gpa, io, &graph, .{ .dirs = libdirs.items }, toyc.LibResolver.of(target));
     defer libs.deinit();
     if (libs.diags.len > 0) return .{ .compile_error = try renderDiags(gpa, libs.diags) };
     const unexported = try libs.unexportedCalls(io, &graph, &tc);
@@ -903,6 +923,12 @@ fn checkExpectFixture(
 
     var e = try parseExpect(gpa, source);
     defer e.deinit(gpa);
+    const pins = try parsePins(source);
+    if (pins.target != null) return try std.fmt.allocPrint(gpa, "{s}: # target: is for .diagnostics fixtures; TOY_TEST_TARGET picks an .expect fixture's", .{entry});
+    if (pins.skips(run_cfg.target)) |why| {
+        runner.note(io, "corpus: {s} skipped: {s}\n", .{ entry, why });
+        return null;
+    }
 
     if (!stress) {
         var r = try compileAndRun(gpa, io, cache, entry, out_name, &e, cwd, .debug);
@@ -1425,4 +1451,22 @@ test "expect harness: parseExpect decodes escapes, passes raw UTF-8, and strips 
         defer e.deinit(gpa);
         try testing.expect(!e.any);
     }
+}
+
+test "pins: # target: picks the check's target, # host: keeps a fixture to a build for the host" {
+    const none = try parsePins("# expect: exit 0\n");
+    try testing.expect(none.target == null and none.skips(.aarch64_linux) == null);
+    const cross = try parsePins("# target: aarch64-linux\n");
+    try testing.expect(cross.target.?.eql(.aarch64_linux));
+    const any = try parsePins("# host: any\n");
+    const mac = try parsePins("# host: macos\n");
+    if (toyc.Target.host) |h| {
+        try testing.expect(any.skips(h) == null);
+        try testing.expectEqual(h.os == .macos, mac.skips(h) == null);
+        for ([_]toyc.Target{ .aarch64_macos, .aarch64_linux, .x86_64_linux }) |t| {
+            if (!t.eql(h)) try testing.expect(any.skips(t) != null);
+        }
+    }
+    try testing.expectError(error.BadHostDirective, parsePins("# host: windows\n"));
+    try testing.expectError(error.BadTargetDirective, parsePins("# target: sparc-linux\n"));
 }

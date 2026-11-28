@@ -63,6 +63,7 @@ pub const Link = @import("link/Link.zig");
 pub const MachO = @import("link/MachO.zig");
 pub const Elf = @import("link/Elf.zig");
 pub const Dylib = @import("link/Dylib.zig");
+pub const ElfLib = @import("link/ElfLib.zig");
 pub const Image = @import("link/Image.zig");
 pub const LibResolver = @import("link/LibResolver.zig");
 pub const CodeSign = @import("link/CodeSign.zig");
@@ -138,6 +139,7 @@ test {
     _ = Elf;
     _ = Image;
     _ = LibResolver;
+    _ = ElfLib;
     _ = CodeSign;
     _ = ObjRead;
     _ = link; // discovers emit.zig's boundary test

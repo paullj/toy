@@ -4,12 +4,11 @@
 //! that it exports the C symbols the program calls. What a library file is, where the
 //! system keeps libraries, which names mean the system C library and which name a
 //! binary records to load one are the format's, so each reader answers them behind
-//! `Resolver`, and `of` picks it from the target. The Mach-O reader is `Dylib.zig`. An
-//! ELF reader (#435) reads a library's SONAME and `.dynsym`. A cross build takes a
-//! library missing from disk by its exact runtime name and skips its symbol check with a
-//! note (#60 T14); `Found` cannot say that yet, so #435 extends it. wasm (#79) has no
-//! library files: a library string is an import module name, so its resolver finds
-//! every name and checks no export.
+//! `Resolver`, and `of` picks it from the target. The Mach-O reader is `Dylib.zig`, the
+//! ELF reader `ElfLib.zig`. A cross build takes a library missing from disk by its exact
+//! runtime name (`Found.unverified`) and skips its symbol check with a note (#60 T14).
+//! wasm (#79) has no library files: a library string is an import module name, so its
+//! resolver takes every name unverified, and says nothing of it (`unchecked_reason`).
 
 const std = @import("std");
 const Io = std.Io;
@@ -34,6 +33,9 @@ pub const Found = union(enum) {
         search_path: ?[]const u8,
         exports: Exports,
     },
+    /// A library not on disk, named by the file the loader looks for (a cross build, #60
+    /// T14). It loads by that name, and its C symbols cannot be checked.
+    unverified: Image.Library,
     /// Only a static archive or object matched: the path of the first one.
     static: []const u8,
     not_found,
@@ -50,6 +52,22 @@ pub const system_c_library = "the system C library";
 /// What a library diagnostic calls `Resolver.cache`.
 pub const system_cache = "the system library cache";
 
+/// The names that mean the system C library on every target: libm, libpthread and libdl
+/// are part of it on macOS and on glibc 2.34 and later, so naming one loads nothing more.
+/// Each reader adds its own file names for it.
+pub const system_aliases = [_][]const u8{ "c", "m", "pthread", "dl" };
+
+/// True for a name that is a static archive or an object file, which cannot be loaded
+/// at run time.
+pub fn isStatic(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".a") or std.mem.endsWith(u8, name, ".o");
+}
+
+pub fn exists(io: Io, path: []const u8) bool {
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
 /// One object format's reader.
 pub const Resolver = struct {
     /// The OS the reader's binaries run on, as the note names it.
@@ -62,6 +80,13 @@ pub const Resolver = struct {
     default_dirs: []const []const u8,
     /// Where a search looks after the folders, by its real name; null for nowhere.
     cache: ?[]const u8,
+    /// The version ending of a library's runtime name, as in `lib<name><example>`, when a
+    /// library missing from disk can be named by that file instead; null when it cannot.
+    runtime_example: ?[]const u8 = null,
+    /// Why a library's C symbols go unchecked when it, or the system C library, is taken
+    /// without its file (`Found.unverified`, `systemOnDisk`); null for a target whose
+    /// libraries never have one on disk, which says nothing.
+    unchecked_reason: ?[]const u8 = "is not on this machine",
     /// How many libraries beyond the system libraries one binary can load.
     max_libraries: Image.LibraryIndex,
     /// The system libraries' exports.
@@ -73,6 +98,8 @@ pub const Resolver = struct {
     /// Whether `exports` holds the C symbol `sym`. True when the reader cannot tell, so
     /// the check never rejects a symbol the loader would bind.
     has: *const fn (arena: std.mem.Allocator, io: Io, cache: *Cache, exports: Exports, sym: []const u8) FindError!bool,
+    /// Whether `system`'s exports can be read on this host, so `has` can reject a symbol.
+    systemOnDisk: *const fn (arena: std.mem.Allocator, io: Io, cache: *Cache) FindError!bool,
 
     /// The note on a diagnostic that says "the system C library".
     pub fn systemNote(r: *const Resolver, a: std.mem.Allocator) ![]const u8 {
@@ -85,19 +112,21 @@ pub const Resolver = struct {
     }
 
     /// The note on a failed search for `name`: the file it looked for, which shows a
-    /// name written with its `lib` prefix, and what `system_cache` is.
+    /// name written with its `lib` prefix, what `system_cache` is, and how to name a
+    /// library that is not on this machine.
     pub fn searchNote(r: *const Resolver, a: std.mem.Allocator, name: []const u8) ![]const u8 {
-        const head = try std.fmt.allocPrint(a, "on {s} toy looked for lib{s}{s}", .{ r.os_name, name, r.suffix });
-        const c = r.cache orelse return head;
-        return std.fmt.allocPrint(a, "{s}, and " ++ system_cache ++ " is {s}", .{ head, c });
+        var head = try std.fmt.allocPrint(a, "on {s} toy looked for lib{s}{s}", .{ r.os_name, name, r.suffix });
+        if (r.cache) |c| head = try std.fmt.allocPrint(a, "{s}, and " ++ system_cache ++ " is {s}", .{ head, c });
+        const v = r.runtime_example orelse return head;
+        return std.fmt.allocPrint(a, "{s}; a library that is not on this machine is named by the file the loader looks for, such as lib{s}{s}", .{ head, name, v });
     }
 };
 
-/// The reader for `target`'s libraries, or null when toy cannot read them yet.
-pub fn of(target: Target) ?*const Resolver {
+/// The reader for `target`'s libraries.
+pub fn of(target: Target) *const Resolver {
     return switch (target.objectFormat()) {
         .macho => &@import("Dylib.zig").resolver,
-        .elf => null,
+        .elf => @import("ElfLib.zig").resolver(target.arch),
     };
 }
 
@@ -130,10 +159,16 @@ test "libraryOf finds a bound symbol and defaults to the system libraries" {
     try testing.expectEqual(@as(?Image.LibraryIndex, null), l.libraryOf("write"));
 }
 
-test "the target picks its reader: Mach-O for macOS, none yet for ELF" {
-    try testing.expect(of(.aarch64_macos) != null);
-    try testing.expect(of(.aarch64_linux) == null);
-    try testing.expect(of(.x86_64_linux) == null);
+test "the target picks its reader: Mach-O for macOS, ELF per ISA for Linux" {
+    try testing.expectEqualStrings(".dylib", of(.aarch64_macos).suffix);
+    try testing.expectEqualStrings(".so", of(.aarch64_linux).suffix);
+    try testing.expect(of(.aarch64_linux) != of(.x86_64_linux));
+    try testing.expect(std.mem.indexOf(u8, of(.x86_64_linux).default_dirs[1], "x86_64-linux-gnu") != null);
+    for ([_][]const u8{ "/usr/lib64", "/lib64" }) |d| {
+        for (of(.aarch64_linux).default_dirs) |have| {
+            if (std.mem.eql(u8, have, d)) break;
+        } else return error.TestExpectedEqual;
+    }
 }
 
 fn stubResolver(cache: ?[]const u8) Resolver {
@@ -148,8 +183,11 @@ fn stubResolver(cache: ?[]const u8) Resolver {
         fn has(_: std.mem.Allocator, _: Io, _: *Cache, _: Exports, _: []const u8) FindError!bool {
             return true;
         }
+        fn systemOnDisk(_: std.mem.Allocator, _: Io, _: *Cache) FindError!bool {
+            return false;
+        }
     };
-    return .{ .os_name = "Linux", .system_name = "libc.so.6", .suffix = ".so", .default_dirs = &.{}, .cache = cache, .max_libraries = 1, .system = &S.none, .find = S.find, .isPath = S.isPath, .has = S.has };
+    return .{ .os_name = "Linux", .system_name = "libc.so.6", .suffix = ".so", .default_dirs = &.{}, .cache = cache, .max_libraries = 1, .system = &S.none, .find = S.find, .isPath = S.isPath, .has = S.has, .systemOnDisk = S.systemOnDisk };
 }
 
 test "the notes name the target's real files, with and without a system library cache" {
@@ -162,7 +200,10 @@ test "the notes name the target's real files, with and without a system library 
     try testing.expectEqualStrings("on Linux toy looked for liblibz.so", try bare.searchNote(a, "libz"));
     const cached = stubResolver("ld.so.cache");
     try testing.expectEqualStrings("on Linux toy looked for libz.so, and the system library cache is ld.so.cache", try cached.searchNote(a, "z"));
-    const macho = of(.aarch64_macos).?;
+    const macho = of(.aarch64_macos);
     try testing.expectEqualStrings("on macOS the system C library is libSystem", try macho.systemNote(a));
     try testing.expectEqualStrings("on macOS toy looked for libtoy-nope.dylib, and the system library cache is the dyld shared cache", try macho.searchNote(a, "toy-nope"));
+    const elf = of(.aarch64_linux);
+    try testing.expectEqualStrings("on Linux the system C library is glibc (libc.so.6)", try elf.systemNote(a));
+    try testing.expectEqualStrings("on Linux toy looked for libfoo.so; a library that is not on this machine is named by the file the loader looks for, such as libfoo.so.1", try elf.searchNote(a, "foo"));
 }

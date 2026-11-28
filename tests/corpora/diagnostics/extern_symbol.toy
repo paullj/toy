@@ -1,3 +1,4 @@
+# host: macos
 # Each extern the program calls must be exported by the library it binds to: a bare extern
 # by the system C library (on macOS libSystem, and what it re-exports, such as libm), a block's by its library, here a
 # shared-cache one that dyld answers for. `check` reports it as `build` does; an extern

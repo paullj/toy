@@ -1,3 +1,4 @@
+# host: macos
 # expect: exit 0
 # expect: stdout "ints 1 2 3 5 8 9\npoints (1, 9) (2, 2) (3, 7) (3, 1)\nkept alive\n"
 # qsort from libSystem with toy comparators: a named fn over ints and a lambda over C
