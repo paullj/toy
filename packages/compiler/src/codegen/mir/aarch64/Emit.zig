@@ -116,19 +116,7 @@ const E = struct {
     }
 
     fn markLine(e: *E, line: u32) error{OutOfMemory}!void {
-        if (line == Ir.no_line) return;
-        const off = e.here();
-        const lines = &e.out.lines;
-        if (lines.items.len > 0) {
-            const last = &lines.items[lines.items.len - 1];
-            if (last.line == line) return;
-            if (last.off == off) {
-                last.line = line;
-                if (lines.items.len > 1 and lines.items[lines.items.len - 2].line == line) _ = lines.pop();
-                return;
-            }
-        }
-        try lines.append(e.gpa, .{ .off = off, .line = line });
+        return Mir.markLine(e.gpa, &e.out.lines, e.here(), line);
     }
 
     fn branch(e: *E, w: u32, block: u32, width: BranchWidth) error{OutOfMemory}!void {

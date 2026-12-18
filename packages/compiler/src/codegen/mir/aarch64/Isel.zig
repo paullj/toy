@@ -864,7 +864,7 @@ const S = struct {
     /// `panic(msg)`, which prints a backtrace and exits; a `brk` backstops it.
     fn panicCall(s: *S, msg: []const u8) Error!void {
         const h = std.hash.Wyhash.hash(Ir.lit_seed, msg);
-        try addLiteral(s.gpa, s.literals, h, msg);
+        try Mir.addLiteral(s.gpa, s.literals, h, msg);
         try s.emit(.{ .sym_addr = .{ .rd = abi.gpr_args[0], .target = .{ .cstr = h } } });
         try s.emit(.{ .mov_imm = .{ .rd = abi.gpr_args[1], .imm = @intCast(msg.len) } });
         const uses = Mir.regBit(abi.gpr_args[0]) | Mir.regBit(abi.gpr_args[1]);
@@ -890,14 +890,6 @@ fn cRetDefs(d: Abi.Desc, ty: Type, layouts: []const types.Layout) Mir.RegSet {
         .sret => {},
     }
     return set;
-}
-
-/// Add a copy of `bytes` to `literals` unless it is there.
-pub fn addLiteral(gpa: std.mem.Allocator, literals: *std.ArrayList(Link.Literal), hash: u64, bytes: []const u8) error{OutOfMemory}!void {
-    for (literals.items) |l| if (l.hash == hash and std.mem.eql(u8, l.bytes, bytes)) return;
-    const copy = try gpa.dupe(u8, bytes);
-    errdefer gpa.free(copy);
-    try literals.append(gpa, .{ .hash = hash, .bytes = copy });
 }
 
 fn condOf(cc: Ir.Cond) Inst.Cond {

@@ -8,7 +8,8 @@
 //!     scan.
 //!   * `Isel` — instruction selection: `Func` (= `Mir.Function(Inst)`), `Input`,
 //!     `newFunc(gpa, ir)`, `select(gpa, input, func, literals)` raising
-//!     `error.Unsupported` on a shape it does not cover, and `addLiteral`.
+//!     `error.Unsupported` on a shape it does not cover (or one of `SelectError`'s
+//!     named gaps, such as `CStructByValue`, on one it does not cover yet).
 //!   * `Peephole` — `run(gpa, func, Options)` over the selected code.
 //!   * `Emit` — the encoder: `Out` (code bytes, relocs, line rows, safepoint call
 //!     offsets) and `encode(gpa, func, frame, fn_line, guard_stack, out)` raising
@@ -92,6 +93,11 @@ pub const Backend = struct {
     start_stub: StubFn,
 };
 
+/// What `Isel.select` may raise: `Unsupported` for a shape no ISA covers (an internal
+/// error), or a named gap this ISA does not lower yet, whose name gives the build's
+/// message its reason: `CStructByValue`, an extern struct passed or returned by value.
+pub const SelectError = error{ OutOfMemory, Unsupported, CStructByValue };
+
 pub const StubFn = *const fn (gpa: std.mem.Allocator, callee: Link.SymName) error{OutOfMemory}!Link.FnCode;
 
 /// The backend for `target`, or null when toy has no ISA module for its arch, or the
@@ -105,7 +111,7 @@ pub fn of(target: Target) ?*const Backend {
 fn moduleOf(comptime arch: Target.Arch) ?type {
     return switch (arch) {
         .aarch64 => @import("mir/aarch64/aarch64.zig"),
-        .x86_64 => null,
+        .x86_64 => @import("mir/x86_64/x86_64.zig"),
     };
 }
 
@@ -149,7 +155,7 @@ pub fn check(comptime I: type) void {
     inline for (decls) |d| if (!@hasDecl(I, d)) @compileError(@typeName(I) ++ " is no ISA module: it has no `" ++ d ++ "`");
     inline for (.{ "caller_saved", "branchTarget", "setBranchTarget", "copyRegs", "operands", "callRegs" }) |d|
         if (!@hasDecl(I.Inst, d)) @compileError(@typeName(I) ++ ".Inst has no `" ++ d ++ "`");
-    inline for (.{ "Func", "Input", "newFunc", "select", "addLiteral" }) |d|
+    inline for (.{ "Func", "Input", "newFunc", "select" }) |d|
         if (!@hasDecl(I.Isel, d)) @compileError(@typeName(I) ++ ".Isel has no `" ++ d ++ "`");
     inline for (.{ "Out", "encode" }) |d|
         if (!@hasDecl(I.Emit, d)) @compileError(@typeName(I) ++ ".Emit has no `" ++ d ++ "`");
@@ -188,10 +194,11 @@ pub fn check(comptime I: type) void {
 
 test {
     _ = @import("mir/aarch64/aarch64.zig");
+    _ = @import("mir/x86_64/x86_64.zig");
 }
 
-test "each target gets the backend for its C convention; x86_64 has no ISA module yet" {
+test "each target gets the backend for its C convention" {
     try std.testing.expectEqual(Target.CAbi.aapcs64_apple, of(Target.aarch64_macos).?.c_abi);
     try std.testing.expectEqual(Target.CAbi.aapcs64, of(Target.aarch64_linux).?.c_abi);
-    try std.testing.expect(of(Target.x86_64_linux) == null);
+    try std.testing.expectEqual(Target.CAbi.sysv64, of(Target.x86_64_linux).?.c_abi);
 }
