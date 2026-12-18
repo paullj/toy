@@ -647,7 +647,7 @@ test "one writer lookup decides which object formats toy emits" {
     try testing.expect(writerOf(.elf) != null);
     try testing.expect(canEmit(.aarch64_macos));
     try testing.expect(canEmit(.aarch64_linux));
-    try testing.expect(!canEmit(.x86_64_linux));
+    try testing.expect(canEmit(.x86_64_linux));
 }
 
 test "backend spike: a 2-import (labs+write) image is byte-identical at -j1 and -jN" {

@@ -14,22 +14,32 @@
 # frame whose return address is in C follows a marked link over the C frames, and stops at
 # any other.
 
+import core/target
+
 # The return address `frame` saved: an address in its caller's code.
 pub fn return_address(frame: int) -> int {
     return word(frame + 8)
 }
 
 # The address of the call `frame` returns from, which keys its caller's stack-map row and
-# names the line in a backtrace. A native call here is one 4-byte instruction.
+# names the line in a backtrace: an address inside the call instruction, the same one the
+# backend records the call's stack map at.
 pub fn call_site(frame: int) -> int {
-    return return_address(frame) - 4
+    return return_address(frame) - call_tail()
 }
 
 # Make `frame` read as called from `site` in the fn whose frame is `caller`, as a signal
 # handler does to go on from the code it interrupted.
 pub fn redirect(frame: int, caller: int, site: int) {
     set_word(frame, caller)
-    set_word(frame + 8, site + 4)
+    set_word(frame + 8, site + call_tail())
+}
+
+# How far a call's site is back from its return address. An AArch64 call is one 4-byte
+# instruction, its site that instruction; an x86-64 call is 2 to 6 bytes, so its site is
+# its last byte, the only one every length reaches back to.
+fn call_tail() -> int {
+    return when target.arch { .aarch64 -> 4, .x86_64 -> 1 }
 }
 
 # The caller's stack pointer at the call `frame` returns to, which its stack map's

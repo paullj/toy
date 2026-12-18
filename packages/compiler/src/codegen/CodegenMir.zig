@@ -86,11 +86,11 @@ pub fn CodegenMir(comptime I: type) type {
                 for (literals.items) |l| gpa.free(l.bytes);
                 literals.deinit(gpa);
             }
-            for (func.literals) |lit| try I.Isel.addLiteral(gpa, &literals, lit.hash, lit.bytes);
+            for (func.literals) |lit| try Mir.addLiteral(gpa, &literals, lit.hash, lit.bytes);
 
             var mf = try I.Isel.newFunc(gpa, func);
             defer mf.deinit(gpa);
-            I.Isel.select(gpa, .{
+            const selected: Isa.SelectError!void = I.Isel.select(gpa, .{
                 .ir = func,
                 .layouts = layouts,
                 .enum_layouts = enum_layouts,
@@ -98,9 +98,11 @@ pub fn CodegenMir(comptime I: type) type {
                 .is_entry = is_entry,
                 .fl = &frame.layout,
                 .roots = roots,
-            }, &mf, &literals) catch |e| switch (e) {
+            }, &mf, &literals);
+            selected catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Unsupported => return fail(gpa, func, diags, "internal compiler error: codegen met a value shape it does not cover"),
+                error.CStructByValue => return fail(gpa, func, diags, "codegen for this target does not pass or return an extern struct by value yet"),
             };
             const rooted_slots = try FrameLayout.rootedSlots(gpa, func, layouts, enum_layouts);
             defer gpa.free(rooted_slots);

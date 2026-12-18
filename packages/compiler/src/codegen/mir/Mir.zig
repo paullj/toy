@@ -55,6 +55,7 @@
 const std = @import("std");
 const Ir = @import("../../ir/Ir.zig");
 const FrameLayout = @import("../frame/FrameLayout.zig");
+const Link = @import("../../link/Link.zig");
 
 pub const RegClass = enum(u1) { gpr, fpr };
 
@@ -363,6 +364,30 @@ pub const Frame = struct {
         };
     }
 };
+
+/// Add a copy of `bytes` to `literals` unless it is there.
+pub fn addLiteral(gpa: std.mem.Allocator, literals: *std.ArrayList(Link.Literal), hash: u64, bytes: []const u8) error{OutOfMemory}!void {
+    for (literals.items) |l| if (l.hash == hash and std.mem.eql(u8, l.bytes, bytes)) return;
+    const copy = try gpa.dupe(u8, bytes);
+    errdefer gpa.free(copy);
+    try literals.append(gpa, .{ .hash = hash, .bytes = copy });
+}
+
+/// Tag the code from `off` on with source `line`: a row only where the line changes, and
+/// an instruction that encodes to nothing gives its offset to the next one's line.
+pub fn markLine(gpa: std.mem.Allocator, lines: *std.ArrayList(Link.LineRow), off: u32, line: u32) error{OutOfMemory}!void {
+    if (line == Ir.no_line) return;
+    if (lines.items.len > 0) {
+        const last = &lines.items[lines.items.len - 1];
+        if (last.line == line) return;
+        if (last.off == off) {
+            last.line = line;
+            if (lines.items.len > 1 and lines.items[lines.items.len - 2].line == line) _ = lines.pop();
+            return;
+        }
+    }
+    try lines.append(gpa, .{ .off = off, .line = line });
+}
 
 const testing = std.testing;
 

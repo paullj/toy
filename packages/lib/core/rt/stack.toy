@@ -28,12 +28,10 @@
 #                     kernel's struct ucontext pads its 8-byte sigset to the same 176)
 #   mcontext          0 fault_address, 8 regs[31], so 240 fp (x29), 256 sp, 264 pc
 #
-# glibc x86_64-linux, for when that target walks frames here: sigaction, stack_t,
-# siginfo_t, the SA_ flags and the signal numbers as aarch64-linux; ucontext_t 40
-# uc_mcontext inline (uc_flags, uc_link, uc_stack before it), whose gregs (8 bytes each)
-# hold REG_RBP (10) at 80, REG_RSP (15) at 120 and REG_RIP (16) at 128 from the mcontext
-# (sysdeps/unix/sysv/linux/x86/sys/ucontext.h). Its call pushes the return address, so the
-# fault's caller is found differently there.
+# glibc x86_64-linux: sigaction, stack_t, siginfo_t, the SA_ flags and the signal numbers
+# as aarch64-linux; ucontext_t 40 uc_mcontext inline (uc_flags, uc_link, uc_stack before
+# it), whose gregs (8 bytes each) hold REG_RBP (10) at 80, REG_RSP (15) at 120 and REG_RIP
+# (16) at 128 from the mcontext (sysdeps/unix/sysv/linux/x86/sys/ucontext.h).
 
 import core/rt/frames
 import core/rt/gc
@@ -82,12 +80,12 @@ pub fn guard() {
 }
 
 fn on_fault(sig: int32, info: int, uc: int) {
-    mc := when target.os { .macos -> word(uc + 48), .linux -> uc + 176 }
+    mc := when target.os { .macos -> word(uc + 48), .linux -> uc + when target.arch { .aarch64 -> 176, .x86_64 -> 40 } }
     # An overflow faults within a page of the stack pointer: a prologue touches each page
     # it opens as it lowers sp. Any other address that near sp is live stack, which does
     # not fault, so this needs no stack bounds (and no pthread imports to find them).
     fault := word(info + when target.os { .macos -> 24, .linux -> 16 })
-    near := fault - word(mc + when target.os { .macos -> 264, .linux -> 256 })
+    near := fault - word(mc + when target.os { .macos -> 264, .linux -> when target.arch { .aarch64 -> 256, .x86_64 -> 120 } })
     if near < -65536 || near >= 65536 {
         # Not an overflow: put the default action back, and returning re-runs the faulting
         # instruction, which then kills the process as it would have without the handler.
@@ -98,8 +96,8 @@ fn on_fault(sig: int32, info: int, uc: int) {
     # one, as if the faulting instruction had been a call, makes the backtrace go on from
     # the fn that overflowed rather than into the signal trampoline. The trace still opens
     # with this fn, which panic's own record names.
-    fp := word(mc + when target.os { .macos -> 248, .linux -> 240 })
-    pc := word(mc + when target.os { .macos -> 272, .linux -> 264 })
+    fp := word(mc + when target.os { .macos -> 248, .linux -> when target.arch { .aarch64 -> 240, .x86_64 -> 80 } })
+    pc := word(mc + when target.os { .macos -> 272, .linux -> when target.arch { .aarch64 -> 264, .x86_64 -> 128 } })
     frames.redirect(frame_address(), fp, pc)
     panic("stack overflow")
 }
