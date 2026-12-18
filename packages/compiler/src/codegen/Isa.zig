@@ -16,7 +16,9 @@
 //!   * Registers, for the selector's checks and for linear scan: `reserved` (never named
 //!     by the selector), `allocatable(class)` in order of preference, `callee_saved`,
 //!     `moveScratch(class)`, and the code linear scan adds: `move`, `jump`, `spillLoad`
-//!     and `spillStore`.
+//!     and `spillStore`. An ISA with two-address or fixed-register instructions (x86)
+//!     declares `operand_constraints = true` and states them in its operands
+//!     (`Mir.Operand.Constraint`); linear scan then honours them.
 //!   * `relocs` — its relocation kinds and how each patches its site (`Link.Patcher`).
 //!     Link carries a kind opaquely, so no other module names an encoding.
 //!   * The two intrinsics core/rt is written over, which `Isel` selects from IR ops:
