@@ -31,10 +31,22 @@
 //! there: the precise stack map. A call that never collects keeps references in callee-
 //! saved registers like any other value.
 //!
+//! CONSTRAINTS. Tied and fixed operands (`Mir.Operand.Constraint`) become plain code before
+//! anything else runs (`lowerConstraints`): a fixed use reads its physical register, which a
+//! move fills just before the instruction; a fixed def writes it, and a move empties it just
+//! after. Those registers are then pinned like a call's argument and result registers. A
+//! tied def first takes a copy of its use, and the instruction reads the def's register in
+//! the use's place, so use and def are one virtual register, which one piece covers across
+//! the instruction (splits fall on even positions, between instructions). The copy is a
+//! hinted copy like any other: when the use dies at the instruction the def shares its
+//! register and the copy is dropped; when the use lives on, the copy stays.
+//!
 //! The allocator is target-independent. `Target` provides `Inst` (as `Mir.Function` asks,
 //! plus `branchTarget`, `setBranchTarget` and `copyRegs`), `allocatable(class)` in order
 //! of preference, `callee_saved`, `moveScratch(class)` (a register nothing else uses), and
-//! `move`, `jump`, `spillLoad` and `spillStore` to build the code it adds.
+//! `move`, `jump`, `spillLoad` and `spillStore` to build the code it adds. A target whose
+//! instructions constrain operands declares `operand_constraints = true`; for the others
+//! the lowering is not compiled in, and a safe build asserts they state none.
 
 const std = @import("std");
 const Mir = @import("Mir.zig");
@@ -80,6 +92,10 @@ pub fn LinearScan(comptime Target: type) type {
         const Loc = Moves.Loc;
 
         pub fn run(gpa: std.mem.Allocator, func: *Func, frame: *Mir.Frame) Error!Result {
+            if (@hasDecl(Target, "operand_constraints") and Target.operand_constraints)
+                try lowerConstraints(gpa, func)
+            else if (std.debug.runtime_safety)
+                assertUnconstrained(func);
             var a: A = .{ .gpa = gpa, .func = func, .frame = frame, .live = try Live.compute(gpa, func) };
             defer a.deinit();
             try a.buildIntervals();
@@ -98,6 +114,83 @@ pub fn LinearScan(comptime Target: type) type {
                 };
             }
             return .{ .maps = maps };
+        }
+
+        /// A target that states a constraint but did not opt in would be allocated as if
+        /// it had none: a silent miscompile, so a safe build fails loudly instead.
+        fn assertUnconstrained(func: *Func) void {
+            for (func.blocks) |*blk| for (blk.insts.items) |*inst| {
+                var buf: [Mir.max_operands]Mir.Operand = undefined;
+                for (inst.operands(&buf)) |o| std.debug.assert(o.constraint == .none);
+            };
+        }
+
+        fn lowerConstraints(gpa: std.mem.Allocator, func: *Func) Error!void {
+            var out: std.ArrayList(Inst) = .empty;
+            defer out.deinit(gpa);
+            for (func.blocks) |*blk| {
+                const any = for (blk.insts.items) |*inst| {
+                    var buf: [Mir.max_operands]Mir.Operand = undefined;
+                    if (for (inst.operands(&buf)) |o| {
+                        if (o.constraint != .none) break true;
+                    } else false) break true;
+                } else false;
+                if (!any) continue;
+                out.clearRetainingCapacity();
+                for (blk.insts.items) |orig| {
+                    var inst = orig;
+                    var buf: [Mir.max_operands]Mir.Operand = undefined;
+                    const ops = inst.operands(&buf);
+                    var after: [Mir.max_operands]Inst = undefined;
+                    var n_after: usize = 0;
+                    for (ops) |o| {
+                        if (o.kind != .def) continue;
+                        const ui = switch (o.constraint) {
+                            .tied => |ui| ui,
+                            else => continue,
+                        };
+                        const u = ops[ui];
+                        std.debug.assert(u.kind == .use and u.constraint == .none);
+                        const src = u.reg.*;
+                        if (src == o.reg.*) continue;
+                        // Another operand reads the def's old value: the copy into the def
+                        // would overwrite it first, so the instruction writes a temporary.
+                        const clash = for (ops) |x| {
+                            if (x.kind != .def and x.reg.* == o.reg.*) break true;
+                        } else false;
+                        if (clash) {
+                            const d = o.reg.*;
+                            const t = try func.newVReg(gpa, func.classOf(d), null);
+                            func.vregs.items[t.index()].ref = d.isVirtual() and func.vregs.items[d.index()].ref;
+                            after[n_after] = Target.move(o.reg.*, t, inst.line);
+                            n_after += 1;
+                            o.reg.* = t;
+                        }
+                        try out.append(gpa, Target.move(o.reg.*, src, inst.line));
+                        for (ops) |x| if (x.kind == .use and x.reg.* == src) {
+                            x.reg.* = o.reg.*;
+                        };
+                    }
+                    for (ops) |o| {
+                        const r = switch (o.constraint) {
+                            .fixed => |r| r,
+                            else => continue,
+                        };
+                        std.debug.assert(o.kind != .keep and !r.isVirtual());
+                        if (o.kind == .use) {
+                            try out.append(gpa, Target.move(r, o.reg.*, inst.line));
+                        } else {
+                            after[n_after] = Target.move(o.reg.*, r, inst.line);
+                            n_after += 1;
+                        }
+                        o.reg.* = r;
+                    }
+                    try out.append(gpa, inst);
+                    try out.appendSlice(gpa, after[0..n_after]);
+                }
+                blk.insts.clearRetainingCapacity();
+                try blk.insts.appendSlice(gpa, out.items);
+            }
         }
 
         const A = struct {
@@ -957,6 +1050,11 @@ pub const TestTarget = struct {
             add: struct { rd: Mir.Reg, rn: Mir.Reg, rm: Mir.Reg },
             /// rd = rn - 1
             dec: struct { rd: Mir.Reg, rn: Mir.Reg },
+            /// rd = 3 * rn - rm, two-address: rd is tied to rn.
+            tsub: struct { rd: Mir.Reg, rn: Mir.Reg, rm: Mir.Reg },
+            /// q = a + 2 * b in x0, r = a - b in x1, with a read from x0, as x86 `div`
+            /// pins its operands.
+            pair: struct { q: Mir.Reg, r: Mir.Reg, a: Mir.Reg, b: Mir.Reg },
             mov: struct { rd: Mir.Reg, rn: Mir.Reg },
             ld: struct { rt: Mir.Reg, ref: Mir.FrameRef },
             st: struct { rt: Mir.Reg, ref: Mir.FrameRef },
@@ -1022,6 +1120,19 @@ pub const TestTarget = struct {
                     buf[2] = .{ .reg = &x.rd, .kind = .def };
                     return buf[0..3];
                 },
+                .tsub => |*x| {
+                    buf[0] = .{ .reg = &x.rn, .kind = .use };
+                    buf[1] = .{ .reg = &x.rm, .kind = .use };
+                    buf[2] = .{ .reg = &x.rd, .kind = .def, .constraint = .{ .tied = 0 } };
+                    return buf[0..3];
+                },
+                .pair => |*x| {
+                    buf[0] = .{ .reg = &x.a, .kind = .use, .constraint = .{ .fixed = Mir.Reg.gp(0) } };
+                    buf[1] = .{ .reg = &x.b, .kind = .use };
+                    buf[2] = .{ .reg = &x.q, .kind = .def, .constraint = .{ .fixed = Mir.Reg.gp(0) } };
+                    buf[3] = .{ .reg = &x.r, .kind = .def, .constraint = .{ .fixed = Mir.Reg.gp(1) } };
+                    return buf[0..4];
+                },
                 .mov => |*x| {
                     buf[0] = .{ .reg = &x.rn, .kind = .use };
                     buf[1] = .{ .reg = &x.rd, .kind = .def };
@@ -1046,6 +1157,7 @@ pub const TestTarget = struct {
 
     pub const caller_saved: Mir.RegSet = Mir.regBit(Mir.Reg.gp(0)) | Mir.regBit(Mir.Reg.gp(1)) | Mir.regBit(Mir.Reg.gp(9));
     pub const callee_saved: Mir.RegSet = Mir.regBit(Mir.Reg.gp(19));
+    pub const operand_constraints = true;
     const gprs = [_]Mir.Reg{ Mir.Reg.gp(0), Mir.Reg.gp(1), Mir.Reg.gp(19) };
     const fprs = [_]Mir.Reg{Mir.Reg.fp(0)};
 
@@ -1123,6 +1235,13 @@ const Machine = struct {
                 .keep => {},
                 .add => |x| m.set(x.rd, m.get(x.rn) +% m.get(x.rn) +% m.get(x.rm)),
                 .dec => |x| m.set(x.rd, m.get(x.rn) -% 1),
+                .tsub => |x| m.set(x.rd, m.get(x.rn) *% 3 -% m.get(x.rm)),
+                .pair => |x| {
+                    const a = m.get(x.a);
+                    const b = m.get(x.b);
+                    m.set(x.q, a +% 2 *% b);
+                    m.set(x.r, a -% b);
+                },
                 .mov => |x| m.set(x.rd, m.get(x.rn)),
                 .ld => |x| m.set(x.rt, m.slots[x.ref.spill]),
                 .st => |x| m.slots[x.ref.spill] = m.get(x.rt),
@@ -1198,7 +1317,7 @@ const Gen = struct {
     }
 
     fn chunk(g: *Gen, n: usize) !void {
-        for (0..n) |_| switch (g.rng.uintLessThan(u8, 9)) {
+        for (0..n) |_| switch (g.rng.uintLessThan(u8, 11)) {
             0, 1 => try g.avail.append(g.gpa, try g.defNew()),
             2, 3 => {
                 const into = if (g.rng.boolean()) g.pick() else blk: {
@@ -1220,6 +1339,23 @@ const Gen = struct {
                 try g.emit(.{ .call = .{ .defs = Mir.regBit(Mir.Reg.gp(0)) } });
                 const r = try g.fresh();
                 try g.emit(.{ .mov = .{ .rd = r, .rn = Mir.Reg.gp(0) } });
+                try g.avail.append(g.gpa, r);
+            },
+            9 => {
+                // Into an existing register too: a redefinition that may name either
+                // source, which the tie's copy must not overwrite before it is read.
+                const into = if (g.rng.boolean()) g.pick() else blk: {
+                    const r = try g.fresh();
+                    try g.avail.append(g.gpa, r);
+                    break :blk r;
+                };
+                try g.emit(.{ .tsub = .{ .rd = into, .rn = g.pick(), .rm = g.pick() } });
+            },
+            10 => {
+                const q = try g.fresh();
+                const r = try g.fresh();
+                try g.emit(.{ .pair = .{ .q = q, .r = r, .a = g.pick(), .b = g.pick() } });
+                try g.avail.append(g.gpa, q);
                 try g.avail.append(g.gpa, r);
             },
             else => {
@@ -1339,6 +1475,18 @@ fn shuffleLayout(gpa: std.mem.Allocator, f: *TF, seed: u64) !void {
     };
 }
 
+fn expectConstraintsHold(f: *TF) !void {
+    for (f.blocks) |b| for (b.insts.items) |i| switch (i.op) {
+        .tsub => |x| try testing.expectEqual(x.rn, x.rd),
+        .pair => |x| {
+            try testing.expectEqual(Mir.Reg.gp(0), x.a);
+            try testing.expectEqual(Mir.Reg.gp(0), x.q);
+            try testing.expectEqual(Mir.Reg.gp(1), x.r);
+        },
+        else => {},
+    };
+}
+
 fn expectRandomPrograms(shuffle: bool) !void {
     const gpa = testing.allocator;
     // How many programs needed each mechanism, so the test cannot pass by never using one.
@@ -1364,6 +1512,7 @@ fn expectRandomPrograms(shuffle: bool) !void {
         };
         defer res.deinit(gpa);
         try testing.expect(f.allPhysical());
+        try expectConstraintsHold(&f);
         const got = try Machine.run(gpa, &f, res.maps);
         defer gpa.free(got);
         testing.expectEqualSlices(u64, want, got) catch |e| {
@@ -1660,4 +1809,219 @@ test "linear scan: a call in a later range of a value clobbers its register; one
     try testing.expectEqualSlices(u64, want, got);
     try testing.expectEqual(Mir.Reg.gp(19), f.blocks[0].insts.items[0].op.imm.rd);
     try testing.expectEqual(@as(u32, 1), frame.spills);
+}
+
+/// Allocates `f` and checks that it computes what it did before and that every operand
+/// constraint holds.
+fn allocChecked(gpa: std.mem.Allocator, f: *TF, frame: *Mir.Frame) !Result {
+    var before = try cloneFunc(gpa, f);
+    defer before.deinit(gpa);
+    const want = try Machine.run(gpa, &before, null);
+    defer gpa.free(want);
+    var res = try LinearScan(TestTarget).run(gpa, f, frame);
+    errdefer res.deinit(gpa);
+    try testing.expect(f.allPhysical());
+    try expectConstraintsHold(f);
+    const got = try Machine.run(gpa, f, res.maps);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u64, want, got);
+    return res;
+}
+
+fn countOp(f: *const TF, tag: std.meta.Tag(@FieldType(TI, "op"))) usize {
+    var n: usize = 0;
+    for (f.blocks) |b| for (b.insts.items) |i| {
+        if (i.op == tag) n += 1;
+    };
+    return n;
+}
+
+fn appendOps(gpa: std.mem.Allocator, b: *TF.Block, ops: []const @FieldType(TI, "op")) !void {
+    for (ops) |op| try b.insts.append(gpa, .{ .op = op });
+}
+
+test "linear scan: a tied def whose use dies there shares its register, with no copy" {
+    const gpa = testing.allocator;
+    var f = try TF.init(gpa, 1);
+    defer f.deinit(gpa);
+    const a = try f.newVReg(gpa, .gpr, null);
+    const b = try f.newVReg(gpa, .gpr, null);
+    const d = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = a, .imm = 50 } },
+        .{ .imm = .{ .rd = b, .imm = 7 } },
+        .{ .tsub = .{ .rd = d, .rn = a, .rm = b } },
+        .{ .use = d },
+        .ret,
+    });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), countOp(&f, .mov));
+}
+
+test "linear scan: a tied def whose use lives on takes a copy of it first" {
+    const gpa = testing.allocator;
+    var f = try TF.init(gpa, 1);
+    defer f.deinit(gpa);
+    const a = try f.newVReg(gpa, .gpr, null);
+    const b = try f.newVReg(gpa, .gpr, null);
+    const d = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = a, .imm = 50 } },
+        .{ .imm = .{ .rd = b, .imm = 7 } },
+        .{ .tsub = .{ .rd = d, .rn = a, .rm = b } },
+        .{ .use = a },
+        .{ .use = d },
+        .ret,
+    });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+    const got = f.blocks[0].insts.items;
+    try testing.expectEqual(@as(usize, 1), countOp(&f, .mov));
+    try testing.expect(got[2].op == .mov and got[3].op == .tsub);
+    try testing.expect(got[0].op.imm.rd != got[3].op.tsub.rd);
+}
+
+test "linear scan: a tied def that redefines the other source does not overwrite it before the read" {
+    const gpa = testing.allocator;
+    var f = try TF.init(gpa, 1);
+    defer f.deinit(gpa);
+    const a = try f.newVReg(gpa, .gpr, null);
+    const b = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = a, .imm = 50 } },
+        .{ .imm = .{ .rd = b, .imm = 7 } },
+        .{ .tsub = .{ .rd = b, .rn = a, .rm = b } },
+        .{ .use = b },
+        .{ .tsub = .{ .rd = a, .rn = a, .rm = a } },
+        .{ .use = a },
+        .ret,
+    });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+}
+
+test "linear scan: a fixed use already in its register needs no move, nor do fixed defs read from theirs" {
+    const gpa = testing.allocator;
+    var f = try TF.init(gpa, 1);
+    defer f.deinit(gpa);
+    const a = try f.newVReg(gpa, .gpr, null);
+    const b = try f.newVReg(gpa, .gpr, null);
+    const q = try f.newVReg(gpa, .gpr, null);
+    const r = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = a, .imm = 50 } },
+        .{ .imm = .{ .rd = b, .imm = 7 } },
+        .{ .pair = .{ .q = q, .r = r, .a = a, .b = b } },
+        .{ .use = r },
+        .{ .use = q },
+        .ret,
+    });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+    try testing.expectEqual(Mir.Reg.gp(0), f.blocks[0].insts.items[0].op.imm.rd);
+    try testing.expectEqual(@as(usize, 0), countOp(&f, .mov));
+}
+
+test "linear scan: a fixed use live on moves into its register, and stays out of the clobbered ones" {
+    const gpa = testing.allocator;
+    var f = try TF.init(gpa, 1);
+    defer f.deinit(gpa);
+    const a = try f.newVReg(gpa, .gpr, null);
+    const b = try f.newVReg(gpa, .gpr, null);
+    const q = try f.newVReg(gpa, .gpr, null);
+    const r = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = a, .imm = 50 } },
+        .{ .imm = .{ .rd = b, .imm = 7 } },
+        .{ .pair = .{ .q = q, .r = r, .a = a, .b = b } },
+        .{ .use = a },
+        .{ .use = r },
+        .{ .use = q },
+        .ret,
+    });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+    const got = f.blocks[0].insts.items;
+    // `a` lives across the instruction that writes x0 and x1, so only x19 keeps it.
+    try testing.expectEqual(Mir.Reg.gp(19), got[0].op.imm.rd);
+    var moved_in = false;
+    for (got) |i| switch (i.op) {
+        .mov => |m| moved_in = moved_in or (m.rd == Mir.Reg.gp(0) and m.rn == Mir.Reg.gp(19)),
+        .pair => break,
+        else => {},
+    };
+    try testing.expect(moved_in);
+}
+
+test "linear scan: a fixed use spilled across a safepoint reloads for the instruction" {
+    const gpa = testing.allocator;
+    var f = try TF.init(gpa, 1);
+    defer f.deinit(gpa);
+    const a = try f.newVReg(gpa, .gpr, null);
+    f.vregs.items[a.index()].ref = true;
+    const b = try f.newVReg(gpa, .gpr, null);
+    const c = try f.newVReg(gpa, .gpr, null);
+    const q = try f.newVReg(gpa, .gpr, null);
+    const r = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = a, .imm = 50 } },
+        .{ .imm = .{ .rd = c, .imm = 9 } },
+        .{ .call = .{} },
+        .{ .imm = .{ .rd = b, .imm = 7 } },
+        .{ .pair = .{ .q = q, .r = r, .a = a, .b = b } },
+        .{ .use = c },
+        .{ .use = r },
+        .{ .use = q },
+        .ret,
+    });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+    try testing.expectEqualSlices(Root, &.{.{ .spill = 0 }}, res.maps[0]);
+    try testing.expect(countOp(&f, .ld) >= 1);
+}
+
+test "linear scan: tied and fixed operands in a loop body under register pressure" {
+    const gpa = testing.allocator;
+    // b0: acc = 1 ; k = 2 ; c = 3 ; b 1
+    // b1: cbnz c, 2 ; b 3
+    // b2: acc = acc*3 - k ; q, r = pair(acc, k) ; use q ; t = r*3 - k ; use t ; call ;
+    //     c = c - 1 ; b 1
+    // b3: use acc ; use k ; ret
+    var f = try TF.init(gpa, 4);
+    defer f.deinit(gpa);
+    const acc = try f.newVReg(gpa, .gpr, null);
+    const k = try f.newVReg(gpa, .gpr, null);
+    const c = try f.newVReg(gpa, .gpr, null);
+    const q = try f.newVReg(gpa, .gpr, null);
+    const r = try f.newVReg(gpa, .gpr, null);
+    const t = try f.newVReg(gpa, .gpr, null);
+    try appendOps(gpa, &f.blocks[0], &.{
+        .{ .imm = .{ .rd = acc, .imm = 1 } },
+        .{ .imm = .{ .rd = k, .imm = 2 } },
+        .{ .imm = .{ .rd = c, .imm = 3 } },
+        .{ .b = 1 },
+    });
+    try appendOps(gpa, &f.blocks[1], &.{ .{ .cbnz = .{ .rn = c, .target = 2 } }, .{ .b = 3 } });
+    try appendOps(gpa, &f.blocks[2], &.{
+        .{ .tsub = .{ .rd = acc, .rn = acc, .rm = k } },
+        .{ .pair = .{ .q = q, .r = r, .a = acc, .b = k } },
+        .{ .use = q },
+        .{ .tsub = .{ .rd = t, .rn = r, .rm = k } },
+        .{ .use = t },
+        .{ .call = .{ .safepoint = false } },
+        .{ .dec = .{ .rd = c, .rn = c } },
+        .{ .b = 1 },
+    });
+    try appendOps(gpa, &f.blocks[3], &.{ .{ .use = acc }, .{ .use = k }, .ret });
+    var frame: Mir.Frame = .{ .layout = undefined };
+    var res = try allocChecked(gpa, &f, &frame);
+    defer res.deinit(gpa);
+    try testing.expect(frame.spills > 0);
 }

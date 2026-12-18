@@ -1,4 +1,4 @@
-//! The aarch64-linux image (#433): what the ELF writer lays out, read back through the
+//! The Linux images (#433, #438): what the ELF writer lays out, read back through the
 //! object reader on any host, and programs that run on the test target.
 
 const std = @import("std");
@@ -134,6 +134,66 @@ test "an aarch64-linux debug build is a glibc PIE entered at _start, with symbol
         if (r.addr == main_addr.? and std.mem.endsWith(u8, lines.fileName(r.file) orelse "", "main.toy")) break r.line;
     } else 0;
     try testing.expectEqual(@as(u64, 3), main_rows);
+}
+
+test "an x86_64-linux build: EM_X86_64, its loader, _start as glibc's, GLOB_DAT imports and rbp frames" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    try harness.requireToy(io);
+    const dir = ".zig-cache/tmp/elf-x86";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const prog = try harness.compile(gpa, io, dir, hello, &.{ "--target", "x86_64-linux" });
+    defer gpa.free(prog);
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, prog, gpa, .unlimited);
+    defer gpa.free(bytes);
+    const o = try ObjRead.parse(bytes);
+    try testing.expectEqual(@as(u16, 62), std.mem.readInt(u16, bytes[18..20], .little));
+
+    const segs = try ObjRead.segments(o, gpa);
+    defer gpa.free(segs);
+    const interp = for (segs) |sg| {
+        if (sg.kind == PT_INTERP) break bytes[@intCast(sg.offset)..][0..@intCast(sg.file_size)];
+    } else "";
+    try testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2\x00", interp);
+
+    const syms = try ObjRead.symbols(o, gpa);
+    defer gpa.free(syms);
+    const entry = std.mem.readInt(u64, bytes[24..32], .little);
+    var main_addr: ?u64 = null;
+    var start_addr: ?u64 = null;
+    for (syms) |sy| {
+        if (std.mem.eql(u8, sy.name, "main")) main_addr = sy.addr;
+        if (std.mem.eql(u8, sy.name, "_start")) start_addr = sy.addr;
+    }
+    try testing.expectEqual(entry, start_addr.?);
+    const text = o.text;
+    // main opens with push rbp; mov rbp, rsp. _start zeroes rbp first and ends in hlt
+    // after its call through the GOT.
+    try testing.expectEqualSlices(u8, &.{ 0x55, 0x48, 0x89, 0xE5 }, text[@intCast(main_addr.? - o.text_addr)..][0..4]);
+    const start = text[@intCast(start_addr.? - o.text_addr)..];
+    try testing.expectEqualSlices(u8, &.{ 0x31, 0xED }, start[0..2]);
+    const hlt = std.mem.indexOfScalar(u8, start, 0xF4).?;
+    try testing.expectEqualSlices(u8, &.{ 0xFF, 0x15 }, start[hlt - 6 ..][0..2]);
+
+    // Every dynamic relocation binds a GOT slot: R_X86_64_GLOB_DAT.
+    const dyn = try ObjRead.dynamicEntries(o, gpa);
+    defer gpa.free(dyn);
+    var rela: u64 = 0;
+    var relasz: u64 = 0;
+    for (dyn) |d| {
+        if (d.tag == 7) rela = d.value;
+        if (d.tag == 8) relasz = d.value;
+    }
+    try testing.expect(relasz >= 24);
+    const off = for (segs) |sg| {
+        if (sg.kind == PT_LOAD and rela >= sg.addr and rela < sg.addr + sg.file_size) break sg.offset + (rela - sg.addr);
+    } else unreachable;
+    var k: u64 = 0;
+    while (k < relasz) : (k += 24) {
+        const info = std.mem.readInt(u64, bytes[@intCast(off + k + 8)..][0..8], .little);
+        try testing.expectEqual(@as(u64, 6), info & 0xFFFFFFFF);
+    }
 }
 
 test "hello, an allocating program and a panic run on the test target, debug and release, at -O0 and -O1" {

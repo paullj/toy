@@ -5273,6 +5273,7 @@ test "a codegen diagnostic is printed with its text" {
     defer threaded.deinit();
     const io = threaded.io();
     try harness.skipUnlessRunnable(io);
+    if ((try harness.config()).target.arch != .aarch64) return harness.runner.skip(io, "only aarch64 caps a frame at 16 MiB; x86-64 addresses a 1 GiB one");
 
     const dir_name = ".toy-test-driver-frame-diag";
     Io.Dir.cwd().deleteTree(io, dir_name) catch {};
@@ -5571,7 +5572,7 @@ test "every enum or range flag lists its valid values, on build, run and check (
     }
 }
 
-test "`toy check --target` checks for that target's os, and a build for one toy cannot emit is R0021 (#422, #433)" {
+test "`toy check --target` checks for that target's os, and every Linux target builds (#422, #433, #438)" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -5598,25 +5599,34 @@ test "`toy check --target` checks for that target's os, and a build for one toy 
     try Io.Dir.cwd().createDirPath(io, dir_name);
     const path = dir_name ++ "/main.toy";
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "fn main() -> int {\n    return 0\n}\n" });
-    for ([_][]const u8{ "aarch64-linux", "aarch64-linux-gnu" }) |t| {
-        const res = try spawnToyBoth(gpa, io, &.{ "build", "--target", t, "-o", dir_name ++ "/linux", path });
+    for ([_][]const u8{ "aarch64-linux", "aarch64-linux-gnu", "x86_64-linux", "x86_64-linux-gnu" }) |t| {
+        const out = try std.fmt.allocPrint(gpa, dir_name ++ "/{s}", .{t});
+        defer gpa.free(out);
+        const res = try spawnToyBoth(gpa, io, &.{ "build", "--target", t, "-o", out, path });
         defer gpa.free(res.out);
         defer gpa.free(res.err);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
-        try Io.Dir.cwd().access(io, dir_name ++ "/linux", .{});
+        try Io.Dir.cwd().access(io, out, .{});
     }
-    for ([_][]const u8{ "x86_64-linux", "x86_64-linux-gnu" }) |t| {
-        const res = try spawnToyBoth(gpa, io, &.{ "build", "--target", t, "-o", dir_name ++ "/never", path });
-        defer gpa.free(res.out);
-        defer gpa.free(res.err);
-        const name = t[0 .. std.mem.indexOf(u8, t, "-gnu") orelse t.len];
-        const want = try std.fmt.allocPrint(gpa, "error[R0021]: code emission for {s} is not supported yet\n  = help: 'toy check --target {s}' checks the program for it\n", .{ name, name });
-        defer gpa.free(want);
-        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, res.term);
-        try testing.expectEqualStrings("", res.out);
-        try testing.expectEqualStrings(want, res.err);
-        try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dir_name ++ "/never", .{}));
-    }
+}
+
+test "an x86_64-linux build refuses an extern struct passed or returned by value until #439" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir_name = ".toy-test-driver-x86-cstruct";
+    Io.Dir.cwd().deleteTree(io, dir_name) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir_name);
+    defer Io.Dir.cwd().deleteTree(io, dir_name) catch {};
+    const path = dir_name ++ "/main.toy";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "import std/io\nextern struct P { x: int32, y: int32 }\nextern {\n    fn div(a: int32, b: int32) -> P\n}\nfn main() {\n    p := unsafe { div(7, 2) }\n    io.println(p.x)\n}\n" });
+    const res = try spawnToyBoth(gpa, io, &.{ "build", "--no-cache", "--target", "x86_64-linux", "-o", dir_name ++ "/x", path });
+    defer gpa.free(res.out);
+    defer gpa.free(res.err);
+    errdefer std.debug.print("{s}\n{s}\n", .{ res.out, res.err });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, res.term);
+    try testing.expect(std.mem.indexOf(u8, res.out, "error: codegen for this target does not pass or return an extern struct by value yet") != null);
 }
 
 test "`toy check` and `toy build` for aarch64-linux resolve the libraries a program names (#435)" {

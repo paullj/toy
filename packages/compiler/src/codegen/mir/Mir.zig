@@ -14,7 +14,9 @@
 //! registers as `Reg`s: a physical register of either file or a virtual register (`VReg`,
 //! with a class and an optional spill home). It reports them through `Inst.operands`, each
 //! a use or a def, and a call also reports, through `Inst.callRegs`, the physical registers
-//! it reads (arguments), the ones it writes (results) and its clobber set. Every instruction carries the source line
+//! it reads (arguments), the ones it writes (results) and its clobber set. An operand may
+//! also be tied to another or fixed to a physical register (`Operand.Constraint`), which
+//! the allocator turns into moves. Every instruction carries the source line
 //! of the IR instruction it came from, and the encoder builds the DWARF line table from
 //! those lines, so allocator-inserted code takes the line of the instruction it serves.
 //! Memory operands are `Mem`: a register or a frame object (`FrameRef`) plus a byte offset.
@@ -53,6 +55,7 @@
 const std = @import("std");
 const Ir = @import("../../ir/Ir.zig");
 const FrameLayout = @import("../frame/FrameLayout.zig");
+const Link = @import("../../link/Link.zig");
 
 pub const RegClass = enum(u1) { gpr, fpr };
 
@@ -145,14 +148,32 @@ pub const Mem = struct {
 pub const Operand = struct {
     reg: *Reg,
     kind: Kind,
+    constraint: Constraint = .none,
 
     /// `keep`: the value stays live through the instruction, in a register or in its
     /// slot, but nothing reads it there. An instruction whose operands are all `keep`
     /// encodes to nothing, and the allocator drops it.
     pub const Kind = enum { use, def, keep };
+
+    /// What the allocator must give a virtual register beyond some register of its class,
+    /// for ISAs whose instructions are not all three-address (#437).
+    ///
+    /// `fixed`: a use reads, or a def writes, this physical register; the allocator moves
+    /// the value in just before the instruction or out just after it. A register the
+    /// instruction overwrites without a result in it is a def of that physical register,
+    /// as a call's result is.
+    ///
+    /// `tied`: a def that must get the register of the use at this index among the
+    /// instruction's operands (two-address code, `add dst, src` with `dst` also read). The
+    /// allocator copies the use into the def first; the copy vanishes when the use dies at
+    /// the instruction.
+    ///
+    /// A target opts in with `operand_constraints` (`LinearScan`); every other must leave
+    /// this `.none`, which a safe build asserts.
+    pub const Constraint = union(enum) { none, fixed: Reg, tied: u8 };
 };
 
-pub const max_operands = 4;
+pub const max_operands = 6;
 
 /// The fixed physical registers of a call, which its operands do not show: what it reads
 /// (arguments), what it writes (results) and what it may overwrite (a superset of `defs`).
@@ -343,6 +364,30 @@ pub const Frame = struct {
         };
     }
 };
+
+/// Add a copy of `bytes` to `literals` unless it is there.
+pub fn addLiteral(gpa: std.mem.Allocator, literals: *std.ArrayList(Link.Literal), hash: u64, bytes: []const u8) error{OutOfMemory}!void {
+    for (literals.items) |l| if (l.hash == hash and std.mem.eql(u8, l.bytes, bytes)) return;
+    const copy = try gpa.dupe(u8, bytes);
+    errdefer gpa.free(copy);
+    try literals.append(gpa, .{ .hash = hash, .bytes = copy });
+}
+
+/// Tag the code from `off` on with source `line`: a row only where the line changes, and
+/// an instruction that encodes to nothing gives its offset to the next one's line.
+pub fn markLine(gpa: std.mem.Allocator, lines: *std.ArrayList(Link.LineRow), off: u32, line: u32) error{OutOfMemory}!void {
+    if (line == Ir.no_line) return;
+    if (lines.items.len > 0) {
+        const last = &lines.items[lines.items.len - 1];
+        if (last.line == line) return;
+        if (last.off == off) {
+            last.line = line;
+            if (lines.items.len > 1 and lines.items[lines.items.len - 2].line == line) _ = lines.pop();
+            return;
+        }
+    }
+    try lines.append(gpa, .{ .off = off, .line = line });
+}
 
 const testing = std.testing;
 

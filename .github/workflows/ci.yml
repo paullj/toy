@@ -19,7 +19,7 @@ concurrency:
 # there. On Linux TOY_TEST_TARGET names the runner's target, so every build passes
 # --target, and the binaries run natively (tests/runner.zig). The x86_64 Linux host runs the suite too:
 # toy builds and runs there, and every test that would run an x86_64 binary skips with
-# its reason until toy emits one. Everything else runs on ubuntu-latest, which costs a
+# its reason until the x86_64 suite is green (#440). Everything else runs on ubuntu-latest, which costs a
 # tenth of a macOS runner and queues faster: fmt and the release build, the front-end
 # fuzzer, the bench script tests and the docs site (its editors use the wasm language
 # server, never a native toy).

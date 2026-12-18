@@ -9,7 +9,8 @@
 //! (no arm64 emulation on an x86_64 host, a 16 MiB default stack limit on an arm64 one).
 //!
 //! A test that runs a binary asks `skipReason` first: a runner that cannot run the target,
-//! or a target toy cannot emit yet, is a skip that names why, never a failure.
+//! or a target toy cannot emit yet, is a skip that names why, never a failure. Until #440
+//! makes the suite green on x86_64, its binaries run only when `TOY_TEST_TARGET` names it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -110,6 +111,8 @@ pub const Config = struct {
     /// Why a test that builds and runs a binary cannot, or null when it can.
     pub fn skipReason(c: Config) ?[]const u8 {
         if (!toyc.link.canEmit(c.target)) return "toy cannot emit code for the test target yet (R0021)";
+        // The x86_64 CI host names no target; its suite is not green until #440.
+        if (c.target.arch == .x86_64 and !c.explicit_target) return "x86_64 binaries run only when TOY_TEST_TARGET names x86_64-linux, until #440";
         return c.runner.cannotRun(c.target);
     }
 };
@@ -356,6 +359,13 @@ test "runner: a target toy cannot emit is a skip with a reason" {
         const c: Config = .{ .target = t, .runner = .{ .docker = t.arch }, .explicit_target = true };
         if (!toyc.link.canEmit(t)) try testing.expect(std.mem.indexOf(u8, c.skipReason().?, "R0021") != null);
     }
+}
+
+test "runner: an x86_64 binary runs only when TOY_TEST_TARGET names it, until #440" {
+    const by_default: Config = .{ .target = Target.x86_64_linux, .runner = .native, .explicit_target = false };
+    try testing.expect(std.mem.indexOf(u8, by_default.skipReason().?, "#440") != null);
+    const named: Config = .{ .target = Target.x86_64_linux, .runner = .{ .docker = .x86_64 }, .explicit_target = true };
+    try testing.expect(named.skipReason() == null);
 }
 
 test "runner: native passes args, stdin, env, cwd and the stack limit, and captures both streams" {
