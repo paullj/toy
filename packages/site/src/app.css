@@ -187,3 +187,32 @@ code, pre, kbd, .font-mono {
 	box-shadow: 1px 1px 0 var(--block);
 	transform: translate(1px, 1px);
 }
+
+/* Rendered markdown: the explain pages and the docs pages. */
+.prose-toy p { margin: 0.6rem 0; color: var(--fg-muted); }
+.prose-toy ul { margin: 0.6rem 0; padding-left: 1.2rem; list-style: disc; color: var(--fg-muted); }
+.prose-toy pre {
+	margin: 0.8rem 0;
+	padding: 0.9rem 1rem;
+	overflow-x: auto;
+	border: 1px solid var(--border);
+	border-radius: 0.6rem;
+	background: var(--code-bg);
+	font-size: 0.75rem;
+}
+.prose-toy :not(pre) > code {
+	font-family: var(--font-mono);
+	font-size: 0.82em;
+	padding: 0.1em 0.35em;
+	border-radius: 0.3rem;
+	background: var(--code-bg);
+	border: 1px solid var(--border);
+	color: var(--fg);
+}
+.prose-toy h2 { margin: 2.5rem 0 0.6rem; font-size: 1.35rem; scroll-margin-top: 2rem; }
+.prose-toy table { display: block; margin: 0.8rem 0; overflow-x: auto; border-collapse: collapse; font-size: 0.8rem; }
+.prose-toy th, .prose-toy td { padding: 0.35rem 0.75rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.prose-toy th { font-weight: 600; }
+.prose-toy td { color: var(--fg-muted); }
+.prose-toy a { text-decoration: underline; text-underline-offset: 2px; }
+.prose-toy a:hover { color: var(--accent); }

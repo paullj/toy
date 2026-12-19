@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { errorDocs, highlightDoc } from './errors';
+import { errorDocs } from './errors';
+import { highlightDoc } from './markdown';
 
 it('colours a // comment as a comment and keeps its text', () => {
 	const html = highlightDoc('x := 1   // error: bad');

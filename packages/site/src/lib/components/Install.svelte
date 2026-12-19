@@ -6,7 +6,7 @@
 	// Placeholder commands: no install script or release binaries exist yet.
 	const systems: Os[] = [
 		{ id: 'macos', label: 'macOS', command: `curl -fsSL ${SITE}/install.sh | sh`, supported: true },
-		{ id: 'linux', label: 'Linux', command: `curl -fsSL ${SITE}/install.sh | sh`, supported: false },
+		{ id: 'linux', label: 'Linux', command: `curl -fsSL ${SITE}/install.sh | sh`, supported: true },
 		{ id: 'windows', label: 'Windows', command: `powershell -c "irm ${SITE}/install.ps1 | iex"`, supported: false }
 	];
 
@@ -59,7 +59,7 @@ cd toy && zig build -Doptimize=ReleaseFast`;
 						>{fromSource}</code
 					></pre>
 			{:else}
-				<span data-testid="install-unsupported">{os.label} is not supported yet. toy only emits macOS arm64 binaries today.</span>
+				<span data-testid="install-unsupported">{os.label} is not supported yet. toy runs on, and builds for, macOS and Linux.</span>
 			{/if}
 		</div>
 	</div>
