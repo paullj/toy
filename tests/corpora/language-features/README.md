@@ -81,3 +81,8 @@ collects before every heap allocation, at `-O0` and at `-O1`, and must meet the 
 allocates, not only in one that outgrows the collection budget. A program whose output
 counts collections, or that allocates too much to collect each time, opts out with
 `# gc-stress: skip`.
+
+A program whose run depends on what an arch translator does not give it opts out of
+runs through one (a `docker:` runner of another arch than the host's, which OrbStack
+runs through Rosetta) with `# emulated: skip`. Such a runner neither builds nor runs it;
+a cross-build (`TOY_CORPUS_OUT`) still builds it, and a native host of its target runs it.
