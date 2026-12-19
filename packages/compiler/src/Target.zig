@@ -28,8 +28,11 @@ pub const aarch64_macos: Target = .{ .arch = .aarch64, .os = .macos, .abi = .app
 pub const aarch64_linux: Target = .{ .arch = .aarch64, .os = .linux, .abi = .gnu };
 pub const x86_64_linux: Target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu };
 
+/// The triples `--target` takes: every spelling but `native`.
+pub const triples = [_][:0]const u8{ "aarch64-macos", "aarch64-linux", "aarch64-linux-gnu", "x86_64-linux", "x86_64-linux-gnu" };
+
 /// Every `--target` spelling the CLI takes, `native` first.
-pub const spellings = [_][:0]const u8{ "native", "aarch64-macos", "aarch64-linux", "aarch64-linux-gnu", "x86_64-linux", "x86_64-linux-gnu" };
+pub const spellings = [_][:0]const u8{"native"} ++ triples;
 
 /// The host, or null when toy cannot build for the machine it runs on.
 pub const host: ?Target = fromParts(builtin.cpu.arch, builtin.os.tag);
@@ -42,7 +45,13 @@ pub const ParseError = error{
 };
 
 pub fn parse(triple: []const u8) ParseError!Target {
-    if (std.mem.eql(u8, triple, "native")) return host orelse error.UnsupportedHost;
+    return parseFor(triple, host);
+}
+
+/// `parse`, with `native` resolved to `h` rather than this machine, so a caller can stand
+/// in for a host toy cannot build for.
+pub fn parseFor(triple: []const u8, h: ?Target) ParseError!Target {
+    if (std.mem.eql(u8, triple, "native")) return h orelse error.UnsupportedHost;
     var it = std.mem.splitScalar(u8, triple, '-');
     const arch = std.meta.stringToEnum(Arch, it.next().?) orelse return error.UnknownTarget;
     const os = std.meta.stringToEnum(Os, it.next() orelse return error.UnknownTarget) orelse return error.UnknownTarget;
@@ -136,7 +145,15 @@ test "parse takes each spelling, with the -gnu suffix optional on linux" {
     try testing.expect((try parse("aarch64-linux-gnu")).eql(aarch64_linux));
     try testing.expect((try parse("x86_64-linux")).eql(x86_64_linux));
     try testing.expect((try parse("x86_64-linux-gnu")).eql(x86_64_linux));
-    for (spellings[1..]) |s| _ = try parse(s);
+    for (triples) |s| _ = try parse(s);
+    try testing.expectEqualStrings("native", spellings[0]);
+    try testing.expectEqual(triples.len + 1, spellings.len);
+}
+
+test "parseFor resolves native to the host it is given" {
+    try testing.expect((try parseFor("native", x86_64_linux)).eql(x86_64_linux));
+    try testing.expectError(error.UnsupportedHost, parseFor("native", null));
+    try testing.expect((try parseFor("aarch64-linux", null)).eql(aarch64_linux));
 }
 
 test "parse rejects what is not a target toy builds for" {

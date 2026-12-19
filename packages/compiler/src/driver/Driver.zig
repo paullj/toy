@@ -26,9 +26,10 @@ const Target = @import("../Target.zig");
 
 pub const cache_root = ".toy";
 
-/// The target when none is named (the CLI without `--target`, the test harnesses, the
-/// LSP): the host, so their cache entries are shared. A host toy cannot build for falls
-/// back to aarch64-macos, so the front-end still checks there.
+/// The target when none is named and no code is emitted (`toy check`, the test harnesses,
+/// the LSP): the host, so their cache entries are shared. A host toy cannot build for
+/// falls back to aarch64-macos, so the front-end still checks there; a build on such a
+/// host must name its target.
 pub const default_target: Target = Target.host orelse .aarch64_macos;
 
 /// The buffer size the cache `dir_buf` needs: `.toy/<stamp>/cache`.
