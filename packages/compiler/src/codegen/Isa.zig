@@ -8,8 +8,7 @@
 //!     scan.
 //!   * `Isel` — instruction selection: `Func` (= `Mir.Function(Inst)`), `Input`,
 //!     `newFunc(gpa, ir)`, `select(gpa, input, func, literals)` raising
-//!     `error.Unsupported` on a shape it does not cover (or one of `SelectError`'s
-//!     named gaps, such as `CStructByValue`, on one it does not cover yet).
+//!     `error.Unsupported` on a shape it does not cover.
 //!   * `Peephole` — `run(gpa, func, Options)` over the selected code.
 //!   * `Emit` — the encoder: `Out` (code bytes, relocs, line rows, safepoint call
 //!     offsets) and `encode(gpa, func, frame, fn_line, guard_stack, out)` raising
@@ -94,9 +93,8 @@ pub const Backend = struct {
 };
 
 /// What `Isel.select` may raise: `Unsupported` for a shape no ISA covers (an internal
-/// error), or a named gap this ISA does not lower yet, whose name gives the build's
-/// message its reason: `CStructByValue`, an extern struct passed or returned by value.
-pub const SelectError = error{ OutOfMemory, Unsupported, CStructByValue };
+/// error).
+pub const SelectError = error{ OutOfMemory, Unsupported };
 
 pub const StubFn = *const fn (gpa: std.mem.Allocator, callee: Link.SymName) error{OutOfMemory}!Link.FnCode;
 

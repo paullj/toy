@@ -32,14 +32,13 @@
 //!     varargs go as fixed arguments, or each in an 8-byte stack slot under
 //!     `varargs = .stack`.
 //!
+//!   * under `eightbyte_classes` (System V) an extern struct of up to 16 bytes goes by
+//!     the class of each eightbyte: INTEGER in the next GPR, SSE in the next FPR, so
+//!     `{int64, float}` takes one of each. It goes wholly to the stack unless every
+//!     eightbyte gets a register.
+//!
 //! The AArch64 conventions (`aapcs64_apple`, `aapcs64`, toy's) are in
-//! `mir/aarch64/abi.zig`. x86-64's `sysv64` (#60 C3) will supply: 6 GPR arguments
-//! (rdi, rsi, rdx, rcx, r8, r9) and 8 XMM ones; `sret_uses_gpr` (the buffer in rdi);
-//! `big_c_struct = .memory` (MEMORY-class structs are copied onto the stack);
-//! `spill_exhausts = false`; 8-byte stack slots; varargs as fixed arguments, the selector
-//! setting %al to the count of `fpr` locations in the plan; no `hfa`. The one SysV rule
-//! the description does not hold yet is the per-eightbyte INTEGER/SSE class of a small
-//! struct (`{int64, float}` in rdi and xmm0): C3 adds it as a `Desc` rule and a location.
+//! `mir/aarch64/abi.zig`, x86-64's (`sysv64`, toy's) in `mir/x86_64/abi.zig`.
 
 const std = @import("std");
 const Typecheck = @import("../../types.zig");
@@ -69,6 +68,9 @@ pub const Desc = struct {
     /// How an extern struct over 16 bytes goes: a pointer to a copy, or the copy itself
     /// on the stack.
     big_c_struct: enum { pointer, memory } = .pointer,
+    /// Whether an extern struct of up to 16 bytes goes by the INTEGER or SSE class of each
+    /// eightbyte (System V), not as a GPR run.
+    eightbyte_classes: bool = false,
 };
 
 /// Argument class:
@@ -132,6 +134,9 @@ pub const ParamLoc = union(enum) {
     fpr_run: struct { first: u8, count: u8, single: bool },
     stack: struct { off: u32, bytes: u32 },
     stack_ptr: u32,
+    /// A C struct of up to 16 bytes in registers: eightbyte k in `regs[k]`, for k below
+    /// `count`. Every eightbyte is INTEGER unless `eightbyte_classes`.
+    eightbytes: struct { count: u8, regs: [2]EbReg },
     /// A zero-sized value (`()`): consumes no register and no stack byte; the
     /// emitter stores/loads nothing. Its presence in the union forces every
     /// `ParamLoc`/`ArgLoc` switch to handle it, so a unit param/arg can never silently
@@ -203,7 +208,9 @@ fn walk(
                     .pointer => w.pointer(),
                     .memory => w.stack(eightbytes(size) * 8, 8),
                 };
-            } else out_locs[i] = w.gprRun(eightbytes(size));
+            } else if (d.eightbyte_classes) {
+                out_locs[i] = w.classed(eightbyteClasses(ty, layouts));
+            } else out_locs[i] = w.integerRun(eightbytes(size));
             continue;
         }
         out_locs[i] = switch (classify(ty, layouts, enum_layouts)) {
@@ -252,6 +259,25 @@ const Walk = struct {
         }
         if (w.d.spill_exhausts) w.ngrn = w.d.gprs;
         return w.stack(n * 8, 8);
+    }
+
+    /// A C struct as a run of GPRs: an all-INTEGER `eightbytes`, or the stack.
+    fn integerRun(w: *Walk, n: u32) ParamLoc {
+        return switch (w.gprRun(n)) {
+            .gpr => |r| .{ .eightbytes = .{ .count = r.count, .regs = Eightbytes.integers(r.count).regs(r.first, 0) } },
+            else => |loc| loc,
+        };
+    }
+
+    /// Each eightbyte in the next register of its class, or the whole struct on the stack
+    /// when one class runs out (a struct never splits between registers and the stack).
+    fn classed(w: *Walk, e: Eightbytes) ParamLoc {
+        const n = e.regCounts();
+        if (w.ngrn + n.gprs > w.d.gprs or w.nsrn + n.fprs > w.d.fprs) return w.stack(@as(u32, e.count) * 8, 8);
+        const regs = e.regs(@intCast(w.ngrn), @intCast(w.nsrn));
+        w.ngrn += n.gprs;
+        w.nsrn += n.fprs;
+        return .{ .eightbytes = .{ .count = e.count, .regs = regs } };
     }
 
     fn pointer(w: *Walk) ParamLoc {
@@ -419,14 +445,99 @@ fn hfaWalk(ty: Type, layouts: []const Layout, count: *u8, single: *?bool) bool {
 }
 
 /// Where a C function returns an extern struct: a homogeneous float aggregate in the FPR
-/// result registers (under `hfa`), one of up to 16 bytes in two GPRs, a larger one
-/// through the buffer the caller points the sret register at.
-pub const CRet = union(enum) { hfa: Hfa, regs: u8, sret };
+/// result registers (under `hfa`), one of up to 16 bytes by eightbyte (INTEGER ones in the
+/// GPR result registers, SSE ones in the FPR result registers, each in order), a larger
+/// one through the buffer the caller points the sret register at.
+pub const CRet = union(enum) { hfa: Hfa, eightbytes: Eightbytes, sret };
 
 pub fn cRet(d: Desc, ty: Type, layouts: []const Layout) CRet {
     if (d.hfa) if (hfaOf(ty, layouts)) |h| return .{ .hfa = h };
     const size = cLayout(ty, layouts).size;
-    return if (size <= 16) .{ .regs = @intCast(eightbytes(size)) } else .sret;
+    if (size > 16) return .sret;
+    return .{ .eightbytes = if (d.eightbyte_classes) eightbyteClasses(ty, layouts) else Eightbytes.integers(@intCast(eightbytes(size))) };
+}
+
+/// The System V class of one eightbyte of a C struct: SSE when it holds only floats,
+/// INTEGER otherwise. MEMORY is the whole struct's class, for one over 16 bytes; a field
+/// cannot straddle eightbytes, since `cLayout` aligns each to its size.
+pub const EbClass = enum { integer, sse };
+
+/// One eightbyte's register: an index into the ISA's argument (or result) registers of
+/// its class.
+pub const EbReg = struct { class: EbClass, idx: u8 };
+
+/// The classes of the 1 or 2 eightbytes of a C struct of up to 16 bytes.
+pub const Eightbytes = struct {
+    count: u8,
+    class: [2]EbClass,
+
+    /// Every eightbyte INTEGER: a struct's shape where the ABI has no eightbyte classes.
+    pub fn integers(count: u8) Eightbytes {
+        return .{ .count = count, .class = .{ .integer, .integer } };
+    }
+
+    pub fn regCounts(e: Eightbytes) struct { gprs: u8, fprs: u8 } {
+        var g: u8 = 0;
+        var f: u8 = 0;
+        for (e.class[0..e.count]) |c| switch (c) {
+            .integer => g += 1,
+            .sse => f += 1,
+        };
+        return .{ .gprs = g, .fprs = f };
+    }
+
+    /// Each eightbyte's register, the GPRs from `gpr` and the FPRs from `fpr` taken in
+    /// order.
+    pub fn regs(e: Eightbytes, gpr: u8, fpr: u8) [2]EbReg {
+        var out: [2]EbReg = @splat(.{ .class = .integer, .idx = 0 });
+        var g = gpr;
+        var f = fpr;
+        for (e.class[0..e.count], 0..) |c, k| {
+            out[k] = .{ .class = c, .idx = switch (c) {
+                .integer => g,
+                .sse => f,
+            } };
+            switch (c) {
+                .integer => g += 1,
+                .sse => f += 1,
+            }
+        }
+        return out;
+    }
+};
+
+/// psABI 3.2.3 for an extern struct of up to 16 bytes: nested structs flattened, each
+/// eightbyte INTEGER if any field in it is not a float.
+pub fn eightbyteClasses(ty: Type, layouts: []const Layout) Eightbytes {
+    const size = cLayout(ty, layouts).size;
+    std.debug.assert(size <= 16);
+    var e: Eightbytes = .{ .count = @intCast(eightbytes(size)), .class = .{ .sse, .sse } };
+    classifyFields(ty, 0, layouts, &e);
+    return e;
+}
+
+fn classifyFields(ty: Type, base: u32, layouts: []const Layout, e: *Eightbytes) void {
+    for (layouts[ty.struct_id].field_types, 0..) |f, i| {
+        const off = base + cFieldOffset(ty, i, layouts);
+        if (isCStruct(f, layouts)) {
+            classifyFields(f, off, layouts, e);
+        } else if (f.kind != .float) e.class[off / 8] = .integer;
+    }
+}
+
+/// How many FPR arguments a call's plan fills: what a System V variadic callee reads
+/// from %al.
+pub fn fprArgs(locs: []const ParamLoc) u8 {
+    var n: u8 = 0;
+    for (locs) |loc| switch (loc) {
+        .fpr => n += 1,
+        .fpr_run => |r| n += r.count,
+        .eightbytes => |e| for (e.regs[0..e.count]) |r| {
+            if (r.class == .sse) n += 1;
+        },
+        else => {},
+    };
+    return n;
 }
 
 const testing = std.testing;
@@ -506,35 +617,48 @@ test "classify: unit is zero" {
     try testing.expectEqual(AbiClass.zero, classify(Type.unit, &.{}, &.{}));
 }
 
-/// The facts x86-64's `sysv64` will supply (#60 C3), to show the description holds them.
-const sysv64_shape: Desc = .{ .gprs = 6, .fprs = 8, .sret_uses_gpr = true, .spill_exhausts = false, .c_structs = true, .big_c_struct = .memory };
-
+/// An extern struct of `fields`, for the classifier tests.
 fn cStruct(name: []const u8, fields: []const Type) Layout {
     return .{ .name = name, .field_names = &.{}, .field_types = @constCast(fields), .offsets = &.{}, .size = @intCast(fields.len * 8), .@"align" = 8, .is_extern = true };
 }
 
-test "a sysv64-shaped description: 6 GPRs, sret takes the first, big structs copied onto the stack, no exhaustion" {
-    const gpa = testing.allocator;
-    const big = [_]Type{ Type.int, Type.int, Type.int };
-    const ls = [_]Layout{cStruct("Big", &big)};
-    const el: []const EnumLayout = &.{};
-    const i = Type.int;
-    const args = [_]Type{ i, i, i, i, Type.str, Type.structT(0), i, Type.float };
-    var plan = try planCall(gpa, sysv64_shape, &args, args.len, Type.structT(0), &ls, el);
-    defer plan.deinit(gpa);
-    try testing.expect(plan.sret);
-    for (0..4) |k| try testing.expectEqual(ParamLoc{ .gpr = .{ .first = @intCast(k + 1), .count = 1 } }, plan.locs[k]);
-    try testing.expectEqual(ParamLoc{ .stack = .{ .off = 0, .bytes = 16 } }, plan.locs[4]);
-    try testing.expectEqual(ParamLoc{ .stack = .{ .off = 16, .bytes = 24 } }, plan.locs[5]);
-    // The str did not exhaust the GPRs: the int after it takes the last one.
-    try testing.expectEqual(ParamLoc{ .gpr = .{ .first = 5, .count = 1 } }, plan.locs[6]);
-    try testing.expectEqual(ParamLoc{ .fpr = 0 }, plan.locs[7]);
-    try testing.expectEqual(@as(u32, 40), plan.stack_bytes);
+/// Only the classes of the eightbytes a struct has: the slot past `count` means nothing.
+fn expectEightbytes(count: u8, class: []const EbClass, got: Eightbytes) !void {
+    try testing.expectEqual(count, got.count);
+    try testing.expectEqualSlices(EbClass, class, got.class[0..got.count]);
+}
 
-    const params = [_]Type{ i, Type.float };
-    var pplan = try planParams(gpa, sysv64_shape, &params, Type.structT(0), &ls, el);
-    defer pplan.deinit(gpa);
-    try testing.expect(pplan.sret);
-    try testing.expectEqual(ParamLoc{ .gpr = .{ .first = 1, .count = 1 } }, pplan.locs[0]);
-    try testing.expectEqual(ParamLoc{ .fpr = 0 }, pplan.locs[1]);
+test "eightbyteClasses: the psABI examples" {
+    const f = Type.float;
+    const f32_ = Type.float32;
+    const int_double = [_]Type{ Type.int32, f };
+    const three_floats = [_]Type{ f32_, f32_, f32_ };
+    const three_longs = [_]Type{ Type.int, Type.int, Type.int };
+    const three_chars = [_]Type{ Type.int8, Type.int8, Type.int8 };
+    const mixed_word = [_]Type{ Type.uint8, Type.uint8, Type.uint8, f32_ };
+    const two_doubles = [_]Type{ f, f };
+    const nested = [_]Type{ Type.structT(1), Type.int32 };
+    const ls = [_]Layout{
+        cStruct("IntDouble", &int_double),
+        cStruct("ThreeFloats", &three_floats),
+        cStruct("ThreeLongs", &three_longs),
+        cStruct("ThreeChars", &three_chars),
+        cStruct("MixedWord", &mixed_word),
+        cStruct("TwoDoubles", &two_doubles),
+        cStruct("Nested", &nested),
+    };
+    const S = Type.structT;
+    const sysv: Desc = .{ .gprs = 6, .fprs = 8, .c_structs = true, .eightbyte_classes = true };
+    try expectEightbytes(2, &.{ .integer, .sse }, eightbyteClasses(S(0), &ls));
+    try expectEightbytes(2, &.{ .sse, .sse }, eightbyteClasses(S(1), &ls));
+    try testing.expectEqual(CRet.sret, cRet(sysv, S(2), &ls));
+    try expectEightbytes(1, &.{.integer}, eightbyteClasses(S(3), &ls));
+    // One float beside ints in an eightbyte makes it INTEGER.
+    try expectEightbytes(1, &.{.integer}, eightbyteClasses(S(4), &ls));
+    try expectEightbytes(2, &.{ .sse, .sse }, cRet(sysv, S(5), &ls).eightbytes);
+    // {{float, float, float}, int32}: the nested struct's third float shares the second
+    // eightbyte with the int.
+    try expectEightbytes(2, &.{ .sse, .integer }, eightbyteClasses(S(6), &ls));
+    // Without eightbyte classes every eightbyte is INTEGER, floats or not.
+    try expectEightbytes(2, &.{ .integer, .integer }, cRet(.{ .gprs = 8, .fprs = 8, .c_structs = true }, S(5), &ls).eightbytes);
 }

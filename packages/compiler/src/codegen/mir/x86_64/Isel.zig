@@ -15,9 +15,8 @@
 //! float-to-int conversion out of range) the selected code fixes the result up, so every
 //! ISA gives the same value (#60 D11).
 //!
-//! An extern struct passed or returned by value, which System V splits into INTEGER and
-//! SSE eightbytes, is C3's (#439): the selector refuses it with
-//! `error.CStructByValue` rather than guess a placement.
+//! An extern struct crosses a C call in its C layout, packed into an image in the C
+//! scratch region and moved from there by the eightbyte classes `Abi` gives it.
 //!
 //! GC facts for the allocator (which values are references, which calls are safepoints,
 //! what a call keeps rooted) come from `GcFacts`, shared by every target.
@@ -42,7 +41,7 @@ const Mem = Mir.Mem;
 
 pub const Func = Mir.Function(Inst);
 
-pub const Error = error{ OutOfMemory, Unsupported, CStructByValue };
+pub const Error = error{ OutOfMemory, Unsupported };
 
 pub const Input = struct {
     ir: *const Ir.Function,
@@ -211,7 +210,7 @@ const S = struct {
                     try s.emit(.{ .copy = .{ .dst = Mem.frame(slot, 0), .src = Mem.reg(t, 0), .size = s.typeSize(ty) } });
                 },
                 .zero => {},
-                .fpr_run => unreachable,
+                .fpr_run, .eightbytes => unreachable,
             }
         }
     }
@@ -220,7 +219,18 @@ const S = struct {
     /// it: a narrow int or bool extended, a float32 zero-extended, an extern struct unpacked
     /// from its C image (in registers, on the stack or behind a pointer).
     fn cParam(s: *S, loc: Abi.ParamLoc, slot: Mir.FrameRef, ty: Type) Error!void {
-        if (Abi.isCStruct(ty, s.in.layouts)) return error.CStructByValue;
+        const img = Mem.frame(.c_scratch, 0);
+        if (Abi.isCStruct(ty, s.in.layouts)) {
+            switch (loc) {
+                .eightbytes => |e| {
+                    for (e.regs[0..e.count], 0..) |r, k| try s.emit(.{ .store = .{ .rt = argReg(r), .mem = at(img, @as(u32, @intCast(k)) * 8) } });
+                    try s.unpackC(ty, img, Mem.frame(slot, 0));
+                },
+                .stack => |st| try s.unpackC(ty, Mem.frame(.incoming, st.off), Mem.frame(slot, 0)),
+                .gpr, .fpr, .fpr_run, .gpr_ptr, .stack_ptr, .zero => unreachable,
+            }
+            return;
+        }
         switch (loc) {
             .gpr => |r| {
                 try s.emit(.{ .store = .{ .rt = abi.gpr_args[r.first], .mem = Mem.frame(slot, 0) } });
@@ -241,7 +251,7 @@ const S = struct {
                 try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(slot, 0) } });
             },
             .zero => {},
-            .gpr_ptr, .stack_ptr, .fpr_run => unreachable,
+            .gpr_ptr, .stack_ptr, .fpr_run, .eightbytes => unreachable,
         }
     }
 
@@ -519,9 +529,7 @@ const S = struct {
         var plan = try Abi.planCall(s.gpa, conv, arg_types.items, c.fixedArgs(), ret_ty, s.in.layouts, s.in.enum_layouts);
         defer plan.deinit(s.gpa);
 
-        const c_ret: ?Type = if (is_c and c.ret_slot != Ir.none_slot and Abi.isCStruct(ret_ty, s.in.layouts)) ret_ty else null;
-        if (c_ret != null) return error.CStructByValue;
-        // A `mut` extern struct crosses as a pointer to its C image, packed in the C
+        // An extern struct crosses in C layout: each one is packed into its image in the C
         // scratch region first, in `FrameLayout.cScratchBytes` order.
         const srcs = try s.gpa.alloc(ArgSrc, if (is_c) c.args.len else 0);
         defer s.gpa.free(srcs);
@@ -529,30 +537,33 @@ const S = struct {
         for (srcs, 0..) |*src, i| {
             src.* = .operand;
             const ty = FrameLayout.cImageType(c, i, s.in.layouts) orelse continue;
-            if (!Ir.Function.isByPtrArg(c.by_ptr, i)) return error.CStructByValue;
-            try s.packC(ty, Mem.reg(try s.val(c.args[i].value), 0), Mem.frame(.c_scratch, img));
-            src.* = .{ .image_addr = img };
+            if (Ir.Function.isByPtrArg(c.by_ptr, i)) {
+                try s.packC(ty, Mem.reg(try s.val(c.args[i].value), 0), Mem.frame(.c_scratch, img));
+                src.* = .{ .image_addr = img };
+            } else {
+                try s.packC(ty, s.memOf(c.args[i]) orelse return error.Unsupported, Mem.frame(.c_scratch, img));
+                src.* = .{ .image = img };
+            }
             img += FrameLayout.roundUp16(Abi.cLayout(ty, s.in.layouts).size);
         }
+        const c_ret: ?Type = if (is_c and c.ret_slot != Ir.none_slot and Abi.isCStruct(ret_ty, s.in.layouts)) ret_ty else null;
 
         var uses = try s.marshalArgs(c.args, plan, srcs);
         if (plan.sret) {
-            try s.emit(.{ .addr = .{ .rd = abi.sret_reg, .mem = Mem.frame(.{ .slot = c.ret_slot }, 0) } });
+            const buf = if (c_ret != null) Mem.frame(.c_scratch, img) else Mem.frame(.{ .slot = c.ret_slot }, 0);
+            try s.emit(.{ .addr = .{ .rd = abi.sret_reg, .mem = buf } });
             uses |= Mir.regBit(abi.sret_reg);
         }
         // A variadic C callee reads how many vector registers carry arguments from al.
         if (is_c and c.fixedArgs() != c.args.len) {
-            var n: i64 = 0;
-            for (plan.locs) |loc| if (loc == .fpr) {
-                n += 1;
-            };
             const rax = Reg.gp(X.RAX);
-            try s.emit(.{ .mov_imm = .{ .rd = rax, .imm = n } });
+            try s.emit(.{ .mov_imm = .{ .rd = rax, .imm = Abi.fprArgs(plan.locs) } });
             uses |= Mir.regBit(rax);
         }
         const callee: Inst.Callee = if (is_c) .{ .import = c.callee.name } else .{ .func = c.callee };
+        const defs = if (c_ret) |rt| cRetDefs(conv, rt, s.in.layouts) else s.retDefs(ret_ty);
         const facts = GcFacts.callFacts(c.callee);
-        try s.emit(.{ .call = .{ .callee = callee, .uses = uses, .defs = s.retDefs(ret_ty), .safepoint = facts.safepoint } });
+        try s.emit(.{ .call = .{ .callee = callee, .uses = uses, .defs = defs, .safepoint = facts.safepoint } });
         // A C callee leaves the bits above its result's width unspecified, and toy keeps
         // every value canonical.
         if (is_c and res != Ir.none_value) {
@@ -561,7 +572,17 @@ const S = struct {
             else
                 try s.normalize(abi.gpr_rets[0], ret_ty);
         }
-        try s.placeResult(res, c.ret_slot, ret_ty);
+        if (c_ret) |rt| {
+            // The result's C bytes into its image, then back into toy layout in its slot.
+            switch (Abi.cRet(conv, rt, s.in.layouts)) {
+                .eightbytes => |e| for (e.regs(0, 0)[0..e.count], 0..) |r, k| {
+                    try s.emit(.{ .store = .{ .rt = retReg(r), .mem = Mem.frame(.c_scratch, img + @as(u32, @intCast(k)) * 8) } });
+                },
+                .sret => {},
+                .hfa => unreachable,
+            }
+            try s.unpackC(rt, Mem.frame(.c_scratch, img), Mem.frame(.{ .slot = c.ret_slot }, 0));
+        } else try s.placeResult(res, c.ret_slot, ret_ty);
         // Each `mut` extern struct argument back into the variable it points at.
         for (srcs, 0..) |src, i| switch (src) {
             .image_addr => |off| try s.unpackC(c.params[i], Mem.frame(.c_scratch, off), Mem.reg(try s.val(c.args[i].value), 0)),
@@ -667,30 +688,41 @@ const S = struct {
                     try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(.outgoing, off) } });
                 },
                 .zero => {},
-                .fpr_run => unreachable,
+                .fpr_run, .eightbytes => unreachable,
             }
         }
         return uses;
     }
 
     fn marshalImage(s: *S, loc: Abi.ArgLoc, src: ArgSrc) Error!Mir.RegSet {
-        const img = switch (src) {
+        var uses: Mir.RegSet = 0;
+        switch (src) {
             .operand => unreachable,
-            .image_addr => |img| img,
-        };
-        switch (loc) {
-            .gpr => |r| {
-                try s.emit(.{ .addr = .{ .rd = abi.gpr_args[r.first], .mem = Mem.frame(.c_scratch, img) } });
-                return Mir.regBit(abi.gpr_args[r.first]);
+            .image => |img| switch (loc) {
+                // Each eightbyte moves whole: the image is padded to 16, so the bytes past a
+                // struct's end are its own padding.
+                .eightbytes => |e| for (e.regs[0..e.count], 0..) |r, k| {
+                    const reg = argReg(r);
+                    try s.emit(.{ .load = .{ .rt = reg, .mem = Mem.frame(.c_scratch, img + @as(u32, @intCast(k)) * 8) } });
+                    uses |= Mir.regBit(reg);
+                },
+                .stack => |st| try s.emit(.{ .copy = .{ .dst = Mem.frame(.outgoing, st.off), .src = Mem.frame(.c_scratch, img), .size = st.bytes } }),
+                .gpr, .fpr, .fpr_run, .gpr_ptr, .stack_ptr, .zero => unreachable,
             },
-            .stack => |st| {
-                const t = try s.temp(.gpr);
-                try s.emit(.{ .addr = .{ .rd = t, .mem = Mem.frame(.c_scratch, img) } });
-                try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(.outgoing, st.off) } });
-                return 0;
+            .image_addr => |img| switch (loc) {
+                .gpr => |r| {
+                    try s.emit(.{ .addr = .{ .rd = abi.gpr_args[r.first], .mem = Mem.frame(.c_scratch, img) } });
+                    uses |= Mir.regBit(abi.gpr_args[r.first]);
+                },
+                .stack => |st| {
+                    const t = try s.temp(.gpr);
+                    try s.emit(.{ .addr = .{ .rd = t, .mem = Mem.frame(.c_scratch, img) } });
+                    try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(.outgoing, st.off) } });
+                },
+                else => unreachable,
             },
-            else => unreachable,
         }
+        return uses;
     }
 
     fn placeResult(s: *S, res: Ir.ValueId, ret_slot: Ir.SlotId, ret_ty: Type) Error!void {
@@ -781,7 +813,7 @@ const S = struct {
 
     fn placeReturn(s: *S, o: Ir.Operand) Error!void {
         const ret_ty = s.ir.ret_type;
-        if (s.ir.c_abi and Abi.isCStruct(ret_ty, s.in.layouts)) return error.CStructByValue;
+        if (s.ir.c_abi and Abi.isCStruct(ret_ty, s.in.layouts)) return s.placeCStructReturn(o, ret_ty);
         switch (Abi.classifyRet(ret_ty, s.in.layouts, s.in.enum_layouts)) {
             .none => if (s.in.is_entry) try s.emit(.{ .mov_imm = .{ .rd = abi.gpr_rets[0], .imm = 0 } }),
             .reg => |r| {
@@ -805,6 +837,27 @@ const S = struct {
         }
     }
 
+    /// A C callback's extern struct result, packed into C layout where C reads it: the buffer
+    /// it passed in rdi, whose address goes back in rax, or the C image loaded into the
+    /// result registers by eightbyte class.
+    fn placeCStructReturn(s: *S, o: Ir.Operand, ty: Type) Error!void {
+        const src = s.memOf(o) orelse return;
+        const img = Mem.frame(.c_scratch, 0);
+        switch (Abi.cRet(s.in.facts.c, ty, s.in.layouts)) {
+            .sret => {
+                const buf = try s.temp(.gpr);
+                try s.emit(.{ .load = .{ .rt = buf, .mem = Mem.frame(.sret_save, 0) } });
+                try s.packC(ty, src, Mem.reg(buf, 0));
+                try s.emit(.{ .mov = .{ .rd = abi.gpr_rets[0], .rn = buf } });
+            },
+            .eightbytes => |e| {
+                try s.packC(ty, src, img);
+                for (e.regs(0, 0)[0..e.count], 0..) |r, k| try s.emit(.{ .load = .{ .rt = retReg(r), .mem = at(img, @as(u32, @intCast(k)) * 8) } });
+            },
+            .hfa => unreachable,
+        }
+    }
+
     /// `panic(msg)`, which prints a backtrace and exits; a `ud2` backstops it.
     fn panicCall(s: *S, msg: []const u8) Error!void {
         const h = std.hash.Wyhash.hash(Ir.lit_seed, msg);
@@ -817,9 +870,36 @@ const S = struct {
     }
 };
 
-/// Where an extern call reads argument `i` instead of its operand: the address of its C
-/// image (a `mut` extern struct), as an offset into the C scratch region.
-const ArgSrc = union(enum) { operand, image_addr: u32 };
+/// Where an extern call reads argument `i` instead of its operand: the bytes of its C
+/// image (a by-value extern struct), or the image's address (a `mut` one), as offsets into
+/// the C scratch region.
+const ArgSrc = union(enum) { operand, image: u32, image_addr: u32 };
+
+fn argReg(r: Abi.EbReg) Reg {
+    return switch (r.class) {
+        .integer => abi.gpr_args[r.idx],
+        .sse => abi.fpr_args[r.idx],
+    };
+}
+
+fn retReg(r: Abi.EbReg) Reg {
+    return switch (r.class) {
+        .integer => abi.gpr_rets[r.idx],
+        .sse => abi.fpr_rets[r.idx],
+    };
+}
+
+fn cRetDefs(d: Abi.Desc, ty: Type, layouts: []const types.Layout) Mir.RegSet {
+    var set: Mir.RegSet = 0;
+    switch (Abi.cRet(d, ty, layouts)) {
+        .eightbytes => |e| for (e.regs(0, 0)[0..e.count]) |r| {
+            set |= Mir.regBit(retReg(r));
+        },
+        .sret => {},
+        .hfa => unreachable,
+    }
+    return set;
+}
 
 fn condOf(cc: Ir.Cond) Inst.Cond {
     return switch (cc) {

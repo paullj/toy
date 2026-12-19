@@ -5610,7 +5610,7 @@ test "`toy check --target` checks for that target's os, and every Linux target b
     }
 }
 
-test "an x86_64-linux build refuses an extern struct passed or returned by value until #439" {
+test "an x86_64-linux build of an extern struct passed and returned by value succeeds (#439)" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -5625,8 +5625,8 @@ test "an x86_64-linux build refuses an extern struct passed or returned by value
     defer gpa.free(res.out);
     defer gpa.free(res.err);
     errdefer std.debug.print("{s}\n{s}\n", .{ res.out, res.err });
-    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, res.term);
-    try testing.expect(std.mem.indexOf(u8, res.out, "error: codegen for this target does not pass or return an extern struct by value yet") != null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    try Io.Dir.cwd().access(io, dir_name ++ "/x", .{});
 }
 
 test "`toy check` and `toy build` for aarch64-linux resolve the libraries a program names (#435)" {
