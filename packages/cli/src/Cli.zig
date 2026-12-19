@@ -161,11 +161,11 @@ pub const spec: Spec.Cli = .{
     .root = .{
         .name = "toy",
         .about = "Build, check, and run toy programs from source",
-        .long_about = "Compile toy programs. With no subcommand, a bare `toy <file>` builds a signed executable; in a dev build --emit lex|parse|ir inspects the pipeline instead. build and run force a build; check reports diagnostics without building.",
+        .long_about = "Compile toy programs. With no subcommand, a bare `toy <file>` builds an executable (signed for macOS); in a dev build --emit lex|parse|ir inspects the pipeline instead. build and run force a build; check reports diagnostics without building.",
         .options = shared_opts,
         .positionals = files_pos,
         .subcommands = &.{
-            .{ .name = "build", .about = "Compile to a signed executable (the default action)", .options = shared_opts, .positionals = files_pos },
+            .{ .name = "build", .about = "Compile to an executable, signed for macOS (the default action)", .options = shared_opts, .positionals = files_pos },
             .{ .name = "run", .about = "Build, then execute the binary with the arguments after -- and report its exit status", .options = shared_opts, .positionals = files_pos, .trailing = "ARGS" },
             .{ .name = "check", .about = "Check syntax and types without building; report all diagnostics", .options = check_opts, .positionals = files_pos, .declined = .{ .owner = "build", .options = check_declined } },
             .{ .name = "explain", .about = "Print the documentation for a diagnostic code, or --list all codes", .options = explain_opts, .positionals = explain_pos },

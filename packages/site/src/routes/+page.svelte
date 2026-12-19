@@ -408,11 +408,12 @@ fn main() -> int {
 						<a href="#performance" class="transition-colors hover:text-[var(--accent)]">Performance</a>
 					</h2>
 					<p class="mt-3 text-sm leading-snug" style="color: var(--fg-muted)">
-						toy compiles to native machine code with its own backend, linker and code signer. The compiler is incremental: a rebuild only compiles the functions that changed.
+						toy compiles to native machine code for macOS and Linux with its own backend, linker and code signer, and any machine it runs on builds for every target. The compiler is incremental: a rebuild only compiles the functions that changed.
 					</p>
 					<Performance />
-					<p class="mt-5 text-sm">
+					<p class="mt-5 flex flex-wrap gap-x-5 gap-y-1 text-sm">
 						<a href={resolve('/benchmarks/')} class="link">See more benchmarks →</a>
+						<a href={resolve('/docs/targets/')} class="link">Targets and cross-compiling →</a>
 					</p>
 				</div>
 			</section>

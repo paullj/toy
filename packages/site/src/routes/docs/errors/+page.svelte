@@ -226,32 +226,4 @@
 		color: var(--accent);
 		font-weight: 600;
 	}
-	.prose-toy :global(p) {
-		margin: 0.6rem 0;
-		color: var(--fg-muted);
-	}
-	.prose-toy :global(ul) {
-		margin: 0.6rem 0;
-		padding-left: 1.2rem;
-		list-style: disc;
-		color: var(--fg-muted);
-	}
-	.prose-toy :global(pre) {
-		margin: 0.8rem 0;
-		padding: 0.9rem 1rem;
-		overflow-x: auto;
-		border: 1px solid var(--border);
-		border-radius: 0.6rem;
-		background: var(--code-bg);
-		font-size: 0.75rem;
-	}
-	.prose-toy :global(:not(pre) > code) {
-		font-family: var(--font-mono);
-		font-size: 0.82em;
-		padding: 0.1em 0.35em;
-		border-radius: 0.3rem;
-		background: var(--code-bg);
-		border: 1px solid var(--border);
-		color: var(--fg);
-	}
 </style>

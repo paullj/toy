@@ -1,5 +1,5 @@
 import { Marked } from 'marked';
-import { highlightLines } from './toy-syntax';
+import { codeRenderer } from './markdown';
 import type { Options, SearchOptions } from 'minisearch';
 
 // The compiler's own `toy explain` pages, so the site and the CLI never disagree.
@@ -28,33 +28,7 @@ export function errorDocs(): ErrorDoc[] {
 		.sort((a, b) => a.code.localeCompare(b.code));
 }
 
-const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-// The pages mark errors with `//` comments, which toy does not have. Swapping each for
-// `# ` (same length) lets the toy tokenizer colour the rest of the line as a comment, and
-// the token lengths then slice the original text back out.
-export function highlightDoc(code: string): string {
-	if (/^(\$ |error\[|warning\[)/.test(code.trimStart())) return escape(code);
-	const lines = code.split('\n');
-	const tokens = highlightLines(lines.map((l) => l.replace(/\/\/(?=(?:[^"]*"[^"]*")*[^"]*$)/, '# ')).join('\n'));
-	return lines
-		.map((line, i) => {
-			let at = 0;
-			return (tokens[i] ?? [])
-				.map((t) => {
-					const text = escape(line.slice(at, (at += t.text.length)));
-					return t.cls ? `<span class="${t.cls}">${text}</span>` : text;
-				})
-				.join('');
-		})
-		.join('\n');
-}
-
-const marked = new Marked({
-	renderer: {
-		code: ({ text }) => `<pre><code>${highlightDoc(text)}</code></pre>\n`
-	}
-});
+const marked = new Marked({ renderer: { code: codeRenderer('toy') } });
 
 export const renderDoc = (doc: ErrorDoc) => marked.parse(doc.markdown, { async: false });
 

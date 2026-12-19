@@ -82,6 +82,19 @@ allocates, not only in one that outgrows the collection budget. A program whose 
 counts collections, or that allocates too much to collect each time, opts out with
 `# gc-stress: skip`.
 
+Every harness that builds and runs programs (the corpus, the integration tests and the
+differential fuzzer) builds for `TOY_TEST_TARGET` (a `--target` spelling; the host by
+default) and runs each binary through `TOY_TEST_RUNNER`: `native` (the default) on this
+machine, or `docker:linux/arm64` / `docker:linux/amd64` in a Docker container through
+`tests/run-docker.sh`. A Mac tests a Linux target with both:
+`TOY_TEST_TARGET=aarch64-linux TOY_TEST_RUNNER=docker:linux/arm64 ./zig-out/bin/toy-corpus-test`.
+A test whose binary the runner cannot run skips and says why. `mise run run:docker
+linux/arm64 ./prog` runs one binary the same way. `TOY_CORPUS_OUT=<dir>` builds every
+runnable fixture into `<dir>` and runs nothing; `TOY_CORPUS_IN=<dir>` runs those binaries
+on another machine, as CI does: it cross-builds the corpus on `ubuntu-latest` and runs it
+on `macos-15` (`aarch64-macos`), `ubuntu-24.04-arm` (`aarch64-linux`) and
+`ubuntu-latest` (`x86_64-linux`).
+
 A program whose run depends on what an arch translator does not give it opts out of
 runs through one (a `docker:` runner of another arch than the host's, which OrbStack
 runs through Rosetta) with `# emulated: skip`. Such a runner neither builds nor runs it;

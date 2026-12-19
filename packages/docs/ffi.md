@@ -49,10 +49,11 @@ be a function type, a C function pointer (see [Callbacks](#callbacks)). Omitting
 `abort`). Any other type is T0037, reported once at the type; the extern stays
 declared, so its calls add no second error.
 
-Calls follow Apple's arm64 C convention: a narrow integer or `bool` returned by C is
-widened to its toy width, a `float` or `float32` goes in a V register (`d` or `s`), and
-arguments that go on the stack are packed at their own size and alignment, as C
-expects.
+Calls follow the target's C convention (see [Targets](targets.md)): Apple's arm64
+convention on `aarch64-macos`, AAPCS64 on `aarch64-linux` and System V on
+`x86_64-linux`. A narrow integer or `bool` returned by C is widened to its toy width, and
+a `float` or `float32` goes in a floating-point register. On `aarch64-macos`, arguments
+that go on the stack are packed at their own size and alignment, as C expects there.
 
 ### float32
 
@@ -100,12 +101,15 @@ fn main() -> int {
 At an extern call it crosses in C layout: each field at its C size and alignment, the
 struct padded to its largest alignment, as C lays out the same declaration.
 
-- **By value** it follows Apple's arm64 convention: a struct of one to four fields that
-  are all `float32` or all `float` (nested structs counted field by field) goes in V
-  registers; any other struct of up to 16 bytes in one or two X registers; a larger one
-  as a pointer to a copy the callee may change. A struct result comes back the same way,
-  a large one through the buffer the caller points `x8` at. A struct that does not fit in
-  the registers left goes on the stack whole.
+- **By value** it follows the target's convention. On arm64 (macOS and Linux) a struct
+  of one to four fields that are all `float32` or all `float` (nested structs counted
+  field by field) goes in V registers; any other struct of up to 16 bytes in one or two
+  X registers; a larger one as a pointer to a copy the callee may change. A struct result
+  comes back the same way, a large one through the buffer the caller points `x8` at. On
+  `x86_64-linux` (System V) a struct of up to 16 bytes goes by each 8-byte half: one of
+  integers in a general register, one of floats in an XMM register; a larger one is
+  copied onto the stack, and a larger result comes back through a buffer the caller
+  passes. A struct that does not fit in the registers left goes on the stack whole.
 - **By pointer**, a `mut` param (`fn fill(mut s: S)` is C's `void fill(struct S *s)`):
   the argument must be a variable or another place, as for a toy `mut` param, and C
   reads and writes it in place. The pointer is valid only during the call, so a C
@@ -289,10 +293,11 @@ fn main() -> int {
 - The extra args have no expected type, so an integer literal is an `int` and a float
   literal a `float`, which is what `%d`, `%lld`, `%f` and `%g` read.
 
-**How it is called.** Apple's arm64 convention for variadic functions differs from
-standard AAPCS64: the named params go in registers and on the stack as for any C call,
-but every extra arg goes on the stack, in its own 8-byte slot, even when argument
-registers are left. Toy follows it, so `printf` reads its args where it expects them.
+**How it is called.** On `aarch64-macos`, Apple's convention for variadic functions
+differs from standard AAPCS64: the named params go in registers and on the stack as for
+any C call, but every extra arg goes on the stack, in its own 8-byte slot, even when
+argument registers are left. On `aarch64-linux` and `x86_64-linux` the extra args go
+as named params do. Toy follows each, so `printf` reads its args where it expects them.
 
 **Output order.** `printf` writes into libc's stdout buffer, while `io.print` writes to
 the file descriptor directly. Call `fflush(0)` (all streams) after `printf` when the
