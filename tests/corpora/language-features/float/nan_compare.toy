@@ -1,0 +1,71 @@
+# Feature: every float compare (the dotted orderings, == and !=) is false on NaN except
+# !=, in float and float32, with NaN on either side and the operands passed in, so the
+# compare runs, both as a value and as a branch condition; and more float args than a
+# call has float registers for (the rest go on the stack), each weighted by its position.
+# expect: stdout "FFFFFT\nFFFFFT\nFFFFFT\nFFFFFT\nFFFFFT\nFFFFFT\nFFFFFT\nTTFFFT\nTTFFFT\nTTFFFT\n650.0\n"
+# expect: exit 0
+import std/io
+
+fn tf(x: bool) -> str {
+    return if x { "T" } else { "F" }
+}
+
+fn row(a: float, b: float) {
+    io.print(tf(a <. b))
+    io.print(tf(a <=. b))
+    io.print(tf(a >. b))
+    io.print(tf(a >=. b))
+    io.print(tf(a == b))
+    io.println(tf(a != b))
+}
+
+fn row32(a: float32, b: float32) {
+    io.print(tf(a <. b))
+    io.print(tf(a <=. b))
+    io.print(tf(a >. b))
+    io.print(tf(a >=. b))
+    io.print(tf(a == b))
+    io.println(tf(a != b))
+}
+
+fn branch(a: float, b: float) {
+    io.print(if a <. b { "T" } else { "F" })
+    io.print(if a <=. b { "T" } else { "F" })
+    io.print(if a >. b { "T" } else { "F" })
+    io.print(if a >=. b { "T" } else { "F" })
+    io.print(if a == b { "T" } else { "F" })
+    io.println(if a != b { "T" } else { "F" })
+}
+
+fn branch32(a: float32, b: float32) {
+    io.print(if a <. b { "T" } else { "F" })
+    io.print(if a <=. b { "T" } else { "F" })
+    io.print(if a >. b { "T" } else { "F" })
+    io.print(if a >=. b { "T" } else { "F" })
+    io.print(if a == b { "T" } else { "F" })
+    io.println(if a != b { "T" } else { "F" })
+}
+
+fn sum(a: float, b: float, c: float, d: float, e: float, f: float, g: float, h: float, i: float, j: float, k: float, l: float) -> float {
+    return a +. b *. 2.0 +. c *. 3.0 +. d *. 4.0 +. e *. 5.0 +. f *. 6.0 +. g *. 7.0 +. h *. 8.0 +. i *. 9.0 +. j *. 10.0 +. k *. 11.0 +. l *. 12.0
+}
+
+fn main() -> int {
+    zero := 0.0
+    nan := zero /. zero
+    row(nan, 1.0)
+    row(1.0, nan)
+    branch(nan, 1.0)
+    branch(1.0, nan)
+    z32: float32 = 0.0
+    nan32 := z32 /. z32
+    row32(nan32, 1.0)
+    row32(1.0, nan32)
+    branch32(nan32, nan32)
+    row(1.0, 2.0)
+    branch(1.0, 2.0)
+    one32: float32 = 1.0
+    branch32(one32, 2.0)
+    io.println(sum(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0))
+    return 0
+}

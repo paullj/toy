@@ -52,6 +52,11 @@
 //! fixture whose output counts collections, or that allocates too much to collect on
 //! every allocation, opts out with `# gc-stress: skip`.
 //!
+//! `# emulated: skip` keeps a fixture from running where the runner translates another
+//! arch (`Runner.emulates`): Rosetta aborts on what a real CPU and kernel give the program
+//! to handle. There it is neither built nor run; a cross-build (`TOY_CORPUS_OUT`) still
+//! builds it, and a native host of its target runs it.
+//!
 //! `TOY_TEST_TARGET` and `TOY_TEST_RUNNER` (see `runner.zig`) pick what the fixtures are
 //! built for and where they run, e.g. `TOY_TEST_RUNNER=docker:linux/arm64` with
 //! `TOY_TEST_TARGET=aarch64-linux`.
@@ -475,6 +480,8 @@ const Expect = struct {
     libdir: std.ArrayList([]const u8) = .empty,
     /// `# gc-stress: skip`: stress mode would change the output or take too long.
     gc_stress_skip: bool = false,
+    /// `# emulated: skip`: the run depends on what an arch translator does not give it.
+    emulated_skip: bool = false,
     /// `# dev-core-imports`: build as a dev build's `--dev-core-imports` does, so the
     /// fixture's own folder can hold a `core/` module.
     dev_core_imports: bool = false,
@@ -558,7 +565,8 @@ fn parseArgs(gpa: std.mem.Allocator, body: []const u8, out: *std.ArrayList([]con
 /// `stdout "<bytes>"`, `stderr "<substr>"` and `compile-error "<substr>"`; the run
 /// inputs are `# stdin: "<bytes>"` (repeats concatenate), `# args: "a" "b c"` (repeats
 /// append), `# env: K=V` and `# include: "<dir>"` (repeats append); `# gc-stress: skip`
-/// keeps the fixture out of the GC stress mode; `# dev-core-imports` builds as a dev build
+/// keeps the fixture out of the GC stress mode, `# emulated: skip` out of an emulated
+/// runner's runs; `# dev-core-imports` builds as a dev build
 /// with that flag. Caller `deinit`s.
 fn parseExpect(gpa: std.mem.Allocator, source: []const u8) !Expect {
     var e: Expect = .{};
@@ -597,6 +605,11 @@ fn parseExpect(gpa: std.mem.Allocator, source: []const u8) !Expect {
         if (std.mem.startsWith(u8, line, "# gc-stress:")) {
             if (!std.mem.eql(u8, std.mem.trim(u8, line["# gc-stress:".len..], " \t\r"), "skip")) return error.BadGcStressDirective;
             e.gc_stress_skip = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "# emulated:")) {
+            if (!std.mem.eql(u8, std.mem.trim(u8, line["# emulated:".len..], " \t\r"), "skip")) return error.BadEmulatedDirective;
+            e.emulated_skip = true;
             continue;
         }
         if (std.mem.startsWith(u8, line, "# env:")) {
@@ -984,6 +997,10 @@ fn checkExpectFixture(
     }
     // A host pin is about the machine that builds, which never built it for this one.
     if (split == .in and pins.host != null) return null;
+    if (e.emulated_skip and split != .out and run_cfg.runner.emulates()) {
+        runner.note(io, "corpus: {s} skipped: the runner emulates its arch\n", .{entry});
+        return null;
+    }
 
     if (!stress) {
         var r = try buildAndRun(gpa, io, cache, entry, out_name, "", &e, cwd, .debug);
@@ -1440,6 +1457,17 @@ test "expect harness: parseExpect reads gc-stress skip and rejects other values"
     defer plain.deinit(gpa);
     try testing.expect(!plain.gc_stress_skip);
     try testing.expectError(error.BadGcStressDirective, parseExpect(gpa, "# gc-stress: maybe\n"));
+}
+
+test "expect harness: parseExpect reads emulated skip and rejects other values" {
+    const gpa = testing.allocator;
+    var e = try parseExpect(gpa, "# expect: exit 1\n# emulated: skip\n");
+    defer e.deinit(gpa);
+    try testing.expect(e.emulated_skip);
+    var plain = try parseExpect(gpa, "# expect: exit 1\n");
+    defer plain.deinit(gpa);
+    try testing.expect(!plain.emulated_skip);
+    try testing.expectError(error.BadEmulatedDirective, parseExpect(gpa, "# emulated: always\n"));
 }
 
 test "expect harness: parseExpect reads the dev-core-imports flag" {

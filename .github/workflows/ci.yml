@@ -12,17 +12,15 @@ concurrency:
 
 # The run matrix (#333): ubuntu-latest cross-builds every runnable corpus program, plain
 # and under GC stress, for each target toy emits into an artifact; the runner of each
-# target (macos-15 for aarch64-macos, ubuntu-24.04-arm for aarch64-linux) downloads and
-# runs it; and one job compares every target's exit codes and stdout line for line.
-# A job that builds and runs toy programs itself (the full Zig suite, the cache and opt
-# gates, the differential fuzzer) runs on each of those runners too, as toy also runs
-# there. On Linux TOY_TEST_TARGET names the runner's target, so every build passes
-# --target, and the binaries run natively (tests/runner.zig). The x86_64 Linux host runs the suite too:
-# toy builds and runs there, and every test that would run an x86_64 binary skips with
-# its reason until the x86_64 suite is green (#440). Everything else runs on ubuntu-latest, which costs a
-# tenth of a macOS runner and queues faster: fmt and the release build, the front-end
-# fuzzer, the bench script tests and the docs site (its editors use the wasm language
-# server, never a native toy).
+# target (macos-15 for aarch64-macos, ubuntu-24.04-arm for aarch64-linux, ubuntu-latest
+# for x86_64-linux) downloads and runs it; and one job compares every target's exit codes
+# and stdout line for line. A job that builds and runs toy programs itself (the full Zig
+# suite, the cache and opt gates, the differential fuzzer) runs on each of those runners
+# too, as toy also runs there. On Linux TOY_TEST_TARGET names the runner's target, so
+# every build passes --target, and the binaries run natively (tests/runner.zig).
+# Everything else runs on ubuntu-latest, which costs a tenth of a macOS runner and queues
+# faster: fmt and the release build, the front-end fuzzer, the bench script tests and the
+# docs site (its editors use the wasm language server, never a native toy).
 # Tools come from mise (pinned in mise.toml).
 jobs:
   # A push that only records bench history needs the site rebuilt, not the Zig suite.
@@ -74,9 +72,8 @@ jobs:
             target: ""
           - os: ubuntu-24.04-arm
             target: aarch64-linux
-          # An x86_64 host: the suite runs, and the binaries it would run skip.
           - os: ubuntu-latest
-            target: ""
+            target: x86_64-linux
     runs-on: ${{ matrix.os }}
     env:
       TOY_TEST_TARGET: ${{ matrix.target }}
@@ -102,7 +99,7 @@ jobs:
       fail-fast: false
       matrix:
         # Runs built binaries, each runner its own: the scripts build for the host.
-        os: [macos-15, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -142,7 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64-macos, aarch64-linux]
+        target: [aarch64-macos, aarch64-linux, x86_64-linux]
     runs-on: ubuntu-latest
     env:
       TOY_TEST_TARGET: ${{ matrix.target }}
@@ -184,6 +181,8 @@ jobs:
             os: macos-15
           - target: aarch64-linux
             os: ubuntu-24.04-arm
+          - target: x86_64-linux
+            os: ubuntu-latest
     runs-on: ${{ matrix.os }}
     env:
       TOY_TEST_TARGET: ${{ matrix.target }}
@@ -271,6 +270,8 @@ jobs:
             target: ""
           - os: ubuntu-24.04-arm
             target: aarch64-linux
+          - os: ubuntu-latest
+            target: x86_64-linux
     runs-on: ${{ matrix.os }}
     env:
       TOY_TEST_TARGET: ${{ matrix.target }}

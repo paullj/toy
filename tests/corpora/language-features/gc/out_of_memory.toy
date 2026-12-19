@@ -4,6 +4,9 @@
 # expect: exit 1
 # expect: stdout ""
 # expect: stderr "out of memory\n"
+# Rosetta aborts the process on an mmap it cannot place rather than failing it, so the
+# panic is checked only where the binary runs on its own arch.
+# emulated: skip
 import std/vec
 
 fn main() -> int {
