@@ -24,8 +24,9 @@ take it. Without it, toy builds for the machine it runs on.
 
 The `-gnu` spellings name the same target as the short ones and build the same bytes.
 Any other value is a usage error that lists these. On a machine that is none of the
-three targets, such as an Intel Mac, `native` is an error too, and a build with no
-`--target` is for `aarch64-macos`.
+three targets, such as an Intel Mac, `native` is an error too, and so is a build or run
+with no `--target`. `toy check` and the language server still work there without
+`--target`: they check the program as `aarch64-macos` sees it.
 
 ```sh
 toy build main.toy                         # for this machine

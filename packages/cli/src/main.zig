@@ -282,7 +282,7 @@ pub fn main(init: std.process.Init) !void {
     // the config, 2 on a usage error or an unreadable entry. `--exit-zero` forces 0
     // regardless.
     if (st.check_seen) {
-        std.process.exit(try runCheck(gpa, out, level, usage, st.target, st.profile.name, st.paths.items, st.check_ndjson, st.check_exit_zero, st.timings, st.jobs(), st.sev, st.allow_core_imports, roots(&st), linkRequest(&st)));
+        std.process.exit(try runCheck(gpa, out, level, usage, frontEndTarget(st.target), st.profile.name, st.paths.items, st.check_ndjson, st.check_exit_zero, st.timings, st.jobs(), st.sev, st.allow_core_imports, roots(&st), linkRequest(&st)));
     }
 
     // The DEFAULT action is to BUILD a signed executable: a bare `toy <file>` (and any
@@ -301,44 +301,71 @@ pub fn main(init: std.process.Init) !void {
 
     // Build the executable: output → `-o`/`--output`, else the default build dir.
     if (build_exe) {
-        std.process.exit(try emitExecutable(gpa, out, level, usage, st.target, st.paths.items, st.out_path, run_after, st.program_args, st.mode, st.codegen_stats, st.profile, st.specialize, st.opt_stats, st.timings, threads, st.sev, st.allow_core_imports, roots(&st), linkRequest(&st)));
+        std.process.exit(try emitExecutable(gpa, out, level, usage, emitTarget(st.target, toyc.Target.host) catch argErr(usage, unsupported_host_message), st.paths.items, st.out_path, run_after, st.program_args, st.mode, st.codegen_stats, st.profile, st.specialize, st.opt_stats, st.timings, threads, st.sev, st.allow_core_imports, roots(&st), linkRequest(&st)));
     }
 
     // `--emit ir`: print the target-independent IR for the whole program.
     if (st.emit == .ir) {
-        std.process.exit(try emitIr(gpa, out, level, usage, st.target, st.paths.items, st.profile, st.specialize, threads, st.sev, st.allow_core_imports, roots(&st)));
+        std.process.exit(try emitIr(gpa, out, level, usage, frontEndTarget(st.target), st.paths.items, st.profile, st.specialize, threads, st.sev, st.allow_core_imports, roots(&st)));
     }
 
-    const results = try Driver.run(gpa, io, st.emit, st.target, st.paths.items);
+    const target = frontEndTarget(st.target);
+    const results = try Driver.run(gpa, io, st.emit, target, st.paths.items);
     defer {
         for (results) |*r| r.deinit(gpa);
         gpa.free(results);
     }
 
-    const failures = try Report.report(out, gpa, level, results, st.emit, st.target, st.dump, st.sev);
+    const failures = try Report.report(out, gpa, level, results, st.emit, target, st.dump, st.sev);
     try out.flush();
     // Signal compilation failure to scripts/CI. (Flush first; exit skips defers.)
     if (failures > 0) std.process.exit(1);
 }
 
-/// The `--target` choice as a `Target`, `native` resolved to the host. With no choice it
-/// is the driver's default, as for the LSP, so a host toy cannot build for still checks.
-fn resolveTarget(usage: Usage, choice: anytype) toyc.Target {
-    const t = choice orelse return Driver.default_target;
-    return toyc.Target.parse(@tagName(t)) catch |e| switch (e) {
-        error.UnsupportedHost => argErr(usage, "toy does not build for this host (" ++ @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "); pass --target"),
+/// The `--target` choice, `native` resolved to `host`; null when none is named. The host
+/// is a parameter so a test can stand in for a machine toy cannot build for.
+fn namedTarget(choice: ?[]const u8, host: ?toyc.Target) error{UnsupportedHost}!?toyc.Target {
+    return toyc.Target.parseFor(choice orelse return null, host) catch |e| switch (e) {
+        error.UnsupportedHost => |u| u,
         // The option's value list is `Target.spellings`, each of which parses.
         error.UnknownTarget => unreachable,
     };
 }
 
-/// `run` executes what it builds, so it takes only the host. Checked before `canEmit`, so
-/// a cross `run` hears that first; the hint names a build only where one would work.
-fn rejectCrossRun(usage: Usage, target: toyc.Target) !?u8 {
-    const host = toyc.Target.host orelse return null;
-    if (target.eql(host)) return null;
+/// The target a command that emits code builds for. With no `--target` it is the host,
+/// so on a host toy cannot build for a missing `--target` is the same error as `native`.
+fn emitTarget(named: ?toyc.Target, host: ?toyc.Target) error{UnsupportedHost}!toyc.Target {
+    return named orelse host orelse error.UnsupportedHost;
+}
+
+/// The target `check` and the inspection modes take: they emit no code, so with no
+/// `--target` they check for the driver's default, as the LSP does.
+fn frontEndTarget(named: ?toyc.Target) toyc.Target {
+    return named orelse Driver.default_target;
+}
+
+const unsupported_host_message = "toy does not build for this host (" ++ @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "); pass --target (one of: " ++ emittable_spellings ++ ")";
+
+const emittable_spellings = blk: {
+    var s: []const u8 = toyc.Target.triples[0];
+    for (toyc.Target.triples[1..]) |t| s = s ++ "|" ++ t;
+    break :blk s;
+};
+
+fn resolveTarget(usage: Usage, choice: anytype) ?toyc.Target {
+    return namedTarget(if (choice) |c| @tagName(c) else null, toyc.Target.host) catch argErr(usage, unsupported_host_message);
+}
+
+/// `run` executes what it builds, so it takes only the host, and on a host toy cannot
+/// build for it takes nothing. Checked before `canEmit`, so a cross `run` hears that
+/// first; the hint names a build only where one would work.
+fn rejectCrossRun(usage: Usage, target: toyc.Target, host: ?toyc.Target) !?u8 {
+    if (host) |h| if (target.eql(h)) return null;
     try sty_err.styled(usage.w, usage.level, "error");
-    try usage.w.print(": toy run runs only programs built for this host ({s}), not for {s}\n", .{ host.name(), target.name() });
+    if (host) |h|
+        try usage.w.print(": toy run runs only programs built for this host ({s}), not for {s}\n", .{ h.name(), target.name() })
+    else
+        try usage.w.print(": toy run runs only programs built for this host, and toy does not build for this host (" ++ @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ ")\n", .{});
     if (toyc.link.canEmit(target))
         try usage.w.print("  = help: build it with 'toy build --target {s}' and run the binary on a machine of that target\n", .{target.name()})
     else
@@ -391,7 +418,8 @@ const State = struct {
     check_ndjson: bool = false,
     // `check --exit-zero`: always exit 0 even with errors (editor/LSP streaming).
     check_exit_zero: bool = false,
-    target: toyc.Target = Driver.default_target,
+    // Null when no `--target` was given; see `emitTarget` and `frontEndTarget`.
+    target: ?toyc.Target = null,
     out_path: ?[]const u8 = null,
     codegen_stats: bool = false,
     mode: Engine.Mode = .normal,
@@ -848,7 +876,7 @@ fn emitExecutable(
         return usage_exit;
     }
 
-    if (run_after) if (try rejectCrossRun(usage, target)) |code| return code;
+    if (run_after) if (try rejectCrossRun(usage, target, toyc.Target.host)) |code| return code;
     if (try rejectUnemittable(usage, target)) |code| return code;
 
     var tail_io = Engine.pool(gpa, threads);
@@ -1619,6 +1647,30 @@ fn listCodes(out: *Io.Writer, level: Style.ColorLevel) !void {
         };
         try out.print("  {s: <6} {s: <8} {s}\n", .{ e.str, sev, e.slug });
     }
+}
+
+test "a missing --target on a host toy cannot build for is the error `native` is" {
+    const t = toyc.Target;
+    try std.testing.expectError(error.UnsupportedHost, namedTarget("native", null));
+    try std.testing.expectError(error.UnsupportedHost, emitTarget(try namedTarget(null, null), null));
+    try std.testing.expectEqual(t.x86_64_linux, try emitTarget(try namedTarget("x86_64-linux", null), null));
+    try std.testing.expectEqual(Driver.default_target, frontEndTarget(try namedTarget(null, null)));
+    try std.testing.expectEqual(t.aarch64_linux, try emitTarget(try namedTarget(null, t.aarch64_linux), t.aarch64_linux));
+    try std.testing.expectEqual(t.aarch64_macos, try emitTarget(try namedTarget("native", t.aarch64_macos), t.aarch64_macos));
+    try std.testing.expect(std.mem.endsWith(u8, unsupported_host_message, "; pass --target (one of: aarch64-macos|aarch64-linux|aarch64-linux-gnu|x86_64-linux|x86_64-linux-gnu)"));
+}
+
+test "toy run on a host toy cannot build for is a usage error, whatever the target" {
+    const t = toyc.Target;
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const usage: Usage = .{ .w = &w, .level = .none };
+    try std.testing.expectEqual(@as(?u8, usage_exit), try rejectCrossRun(usage, t.x86_64_linux, null));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "toy does not build for this host") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "'toy build --target x86_64-linux'") != null);
+    w = .fixed(&buf);
+    try std.testing.expectEqual(@as(?u8, null), try rejectCrossRun(usage, t.aarch64_linux, t.aarch64_linux));
+    try std.testing.expectEqual(@as(?u8, usage_exit), try rejectCrossRun(usage, t.x86_64_linux, t.aarch64_linux));
 }
 
 test {
