@@ -102,7 +102,6 @@ pub fn CodegenMir(comptime I: type) type {
             selected catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Unsupported => return fail(gpa, func, diags, "internal compiler error: codegen met a value shape it does not cover"),
-                error.CStructByValue => return fail(gpa, func, diags, "codegen for this target does not pass or return an extern struct by value yet"),
             };
             const rooted_slots = try FrameLayout.rootedSlots(gpa, func, layouts, enum_layouts);
             defer gpa.free(rooted_slots);

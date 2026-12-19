@@ -1,0 +1,35 @@
+# expect: exit 0
+# expect: stdout "make 7 2.5\nswap 5.0 8\nspill 32330.0\ncb -798.25\nva 9.75\n"
+# libdir: "@harness"
+# Extern structs whose eightbytes hold an int and a float, both ways and as a callback's
+# params and result. System V splits them between a GPR and an XMM register; a struct that
+# cannot have every register it needs goes wholly on the stack. A variadic call counts
+# the struct's SSE eightbyte in %al.
+import std/io
+
+extern struct IntDouble { a: int, b: float }
+extern struct DoubleInt { a: float, b: int32 }
+
+extern "toyffi" {
+    fn toyffi_id_make(a: int, b: float) -> IntDouble
+    fn toyffi_id_swap(s: IntDouble) -> DoubleInt
+    fn toyffi_id_spill(a: int, b: int, c: int, d: int, e: int, x: IntDouble, y: IntDouble, z: float) -> float
+    fn toyffi_cb_mixed(cb: fn(IntDouble, DoubleInt) -> DoubleInt) -> float
+    fn toyffi_va_id(s: IntDouble, n: int32, ...) -> float
+}
+
+fn mix(x: IntDouble, y: DoubleInt) -> DoubleInt {
+    DoubleInt { a: x.b +. y.a, b: if x.a == 3 { y.b * 2 } else { 0 } }
+}
+
+fn main() -> int {
+    m := unsafe { toyffi_id_make(7, 2.5) }
+    io.println("make ".concat(m.a.to_string()).concat(" ").concat(m.b.to_string()))
+    s := unsafe { toyffi_id_swap(m) }
+    io.println("swap ".concat(s.a.to_string()).concat(" ").concat(s.b.to_string()))
+    q := unsafe { toyffi_id_spill(1, 2, 3, 4, 5, IntDouble { a: 10, b: 0.5 }, IntDouble { a: 3, b: 2.0 }, 3.0) }
+    io.println("spill ".concat(q.to_string()))
+    io.println("cb ".concat(unsafe { toyffi_cb_mixed(mix) }.to_string()))
+    io.println("va ".concat(unsafe { toyffi_va_id(IntDouble { a: 4, b: 0.5 }, 2, 1.25, 2.0) }.to_string()))
+    return 0
+}

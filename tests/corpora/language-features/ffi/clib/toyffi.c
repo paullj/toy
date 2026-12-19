@@ -326,6 +326,26 @@ long toyffi_call_unchained(long (*cb)(long), long x) {
           "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26",
           "v27", "v28", "v29", "v30", "v31", "memory", "cc");
     return r;
+#elif defined(__x86_64__)
+    // rbp gets the bogus record across the call; r12 and r13 keep rsp and rbp. The stack
+    // drops past the red zone, where a leaf may keep locals, and is 16-aligned at the call.
+    static long bogus[2] = {0x7ffffffffff0, 0};
+    long r, a = x, f = (long)cb, b = (long)bogus;
+    __asm__ volatile(
+        "mov %%rsp, %%r12\n"
+        "mov %%rbp, %%r13\n"
+        "sub $128, %%rsp\n"
+        "and $-16, %%rsp\n"
+        "mov %%rdx, %%rbp\n"
+        "call *%%rsi\n"
+        "mov %%r13, %%rbp\n"
+        "mov %%r12, %%rsp\n"
+        : "=a"(r), "+D"(a), "+S"(f), "+d"(b)
+        :
+        : "rcx", "r8", "r9", "r10", "r11", "r12", "r13", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
+          "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+          "xmm15", "memory", "cc");
+    return r;
 #else
     return cb(x);
 #endif
@@ -340,5 +360,52 @@ void toyffi_store(long (*cb)(long)) { toyffi_stored = cb; }
 // Not a tail call: the callback must return into this C frame.
 long toyffi_fire(long x) {
     volatile long r = toyffi_stored(x);
+    return r;
+}
+
+// Structs whose eightbytes differ in class: System V passes {long, double} in a GPR and an
+// XMM register, {double, int} in an XMM and a GPR.
+struct toyffi_intdouble {
+    long a;
+    double b;
+};
+
+struct toyffi_doubleint {
+    double a;
+    int32_t b;
+};
+
+struct toyffi_intdouble toyffi_id_make(long a, double b) {
+    struct toyffi_intdouble r = {a, b};
+    return r;
+}
+
+struct toyffi_doubleint toyffi_id_swap(struct toyffi_intdouble s) {
+    struct toyffi_doubleint r = {s.b * 2, (int32_t)(s.a + 1)};
+    return r;
+}
+
+// Five longs leave one GPR: the first struct takes it and an XMM, the second has no GPR
+// and goes wholly on the stack, and the double after it still takes an XMM.
+double toyffi_id_spill(long a, long b, long c, long d, long e, struct toyffi_intdouble x,
+                       struct toyffi_intdouble y, double z) {
+    return a + b + c + d + e + x.a + x.b * 10 + y.a * 100 + y.b * 1000 + z * 10000;
+}
+
+double toyffi_cb_mixed(struct toyffi_doubleint (*cb)(struct toyffi_intdouble, struct toyffi_doubleint)) {
+    struct toyffi_intdouble a = {3, 0.5};
+    struct toyffi_doubleint b = {1.25, -4};
+    struct toyffi_doubleint r = cb(a, b);
+    return r.a + r.b * 100;
+}
+
+// A variadic callee whose fixed struct takes an XMM register: System V's %al counts it
+// along with the double varargs.
+double toyffi_va_id(struct toyffi_intdouble s, int32_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double r = s.a + s.b;
+    for (int32_t i = 0; i < n; i++) r += va_arg(ap, double) * (i + 1);
+    va_end(ap);
     return r;
 }

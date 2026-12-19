@@ -204,7 +204,7 @@ const S = struct {
                     try s.emit(.{ .copy = .{ .dst = Mem.frame(slot, 0), .src = Mem.reg(t, 0), .size = s.typeSize(ty) } });
                 },
                 .zero => {},
-                .fpr_run => unreachable,
+                .fpr_run, .eightbytes => unreachable,
             }
         }
     }
@@ -216,8 +216,8 @@ const S = struct {
         const img = Mem.frame(.c_scratch, 0);
         if (Abi.isCStruct(ty, s.in.layouts)) {
             switch (loc) {
-                .gpr => |r| {
-                    for (0..r.count) |k| try s.emit(.{ .store = .{ .rt = abi.gpr_args[r.first + k], .mem = Mem.frame(.c_scratch, @intCast(k * 8)) } });
+                .eightbytes => |e| {
+                    for (e.regs[0..e.count], 0..) |r, k| try s.emit(.{ .store = .{ .rt = argReg(r), .mem = Mem.frame(.c_scratch, @intCast(k * 8)) } });
                     try s.unpackC(ty, img, Mem.frame(slot, 0));
                 },
                 .fpr_run => |r| {
@@ -233,7 +233,7 @@ const S = struct {
                     try s.emit(.{ .load = .{ .rt = p, .mem = Mem.frame(.incoming, off) } });
                     try s.unpackC(ty, Mem.reg(p, 0), Mem.frame(slot, 0));
                 },
-                .fpr, .zero => unreachable,
+                .gpr, .fpr, .zero => unreachable,
             }
             return;
         }
@@ -257,7 +257,7 @@ const S = struct {
                 try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(slot, 0) } });
             },
             .zero => {},
-            .gpr_ptr, .stack_ptr, .fpr_run => unreachable,
+            .gpr_ptr, .stack_ptr, .fpr_run, .eightbytes => unreachable,
         }
     }
 
@@ -567,7 +567,9 @@ const S = struct {
                     const elem: u32 = if (h.single) 4 else 8;
                     try s.emit(.{ .store = .{ .rt = abi.fpr_rets[k], .mem = Mem.frame(.c_scratch, img + @as(u32, @intCast(k)) * elem), .size = if (h.single) .b4 else .b8 } });
                 },
-                .regs => |n| for (0..n) |k| try s.emit(.{ .store = .{ .rt = abi.gpr_rets[k], .mem = Mem.frame(.c_scratch, img + @as(u32, @intCast(k)) * 8) } }),
+                .eightbytes => |e| for (e.regs(0, 0)[0..e.count], 0..) |r, k| {
+                    try s.emit(.{ .store = .{ .rt = retReg(r), .mem = Mem.frame(.c_scratch, img + @as(u32, @intCast(k)) * 8) } });
+                },
                 .sret => {},
             }
             try s.unpackC(rt, Mem.frame(.c_scratch, img), Mem.frame(.{ .slot = c.ret_slot }, 0));
@@ -675,7 +677,7 @@ const S = struct {
                     try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(.outgoing, off) } });
                 },
                 .zero => {},
-                .fpr_run => unreachable,
+                .fpr_run, .eightbytes => unreachable,
             }
         }
         return uses;
@@ -686,8 +688,8 @@ const S = struct {
         switch (src) {
             .operand => unreachable,
             .image => |img| switch (loc) {
-                .gpr => |r| for (0..r.count) |k| {
-                    const reg = abi.gpr_args[r.first + k];
+                .eightbytes => |e| for (e.regs[0..e.count], 0..) |r, k| {
+                    const reg = argReg(r);
                     try s.emit(.{ .load = .{ .rt = reg, .mem = Mem.frame(.c_scratch, img + @as(u32, @intCast(k)) * 8) } });
                     uses |= Mir.regBit(reg);
                 },
@@ -708,7 +710,7 @@ const S = struct {
                     try s.emit(.{ .addr = .{ .rd = t, .mem = Mem.frame(.c_scratch, img) } });
                     try s.emit(.{ .store = .{ .rt = t, .mem = Mem.frame(.outgoing, off) } });
                 },
-                .fpr, .zero => unreachable,
+                .gpr, .fpr, .zero => unreachable,
             },
             .image_addr => |img| switch (loc) {
                 .gpr => |r| {
@@ -849,9 +851,9 @@ const S = struct {
                 try s.emit(.{ .load = .{ .rt = buf, .mem = Mem.frame(.sret_save, 0) } });
                 try s.packC(ty, src, Mem.reg(buf, 0));
             },
-            .regs => |n| {
+            .eightbytes => |e| {
                 try s.packC(ty, src, img);
-                for (0..n) |k| try s.emit(.{ .load = .{ .rt = abi.gpr_rets[k], .mem = at(img, @as(u32, @intCast(k)) * 8) } });
+                for (e.regs(0, 0)[0..e.count], 0..) |r, k| try s.emit(.{ .load = .{ .rt = retReg(r), .mem = at(img, @as(u32, @intCast(k)) * 8) } });
             },
             .hfa => |h| {
                 try s.packC(ty, src, img);
@@ -878,14 +880,28 @@ const S = struct {
 /// the C scratch region.
 const ArgSrc = union(enum) { operand, image: u32, image_addr: u32 };
 
+fn argReg(r: Abi.EbReg) Reg {
+    return switch (r.class) {
+        .integer => abi.gpr_args[r.idx],
+        .sse => abi.fpr_args[r.idx],
+    };
+}
+
+fn retReg(r: Abi.EbReg) Reg {
+    return switch (r.class) {
+        .integer => abi.gpr_rets[r.idx],
+        .sse => abi.fpr_rets[r.idx],
+    };
+}
+
 fn cRetDefs(d: Abi.Desc, ty: Type, layouts: []const types.Layout) Mir.RegSet {
     var set: Mir.RegSet = 0;
     switch (Abi.cRet(d, ty, layouts)) {
         .hfa => |h| for (0..h.count) |k| {
             set |= Mir.regBit(abi.fpr_rets[k]);
         },
-        .regs => |n| for (0..n) |k| {
-            set |= Mir.regBit(abi.gpr_rets[k]);
+        .eightbytes => |e| for (e.regs(0, 0)[0..e.count]) |r| {
+            set |= Mir.regBit(retReg(r));
         },
         .sret => {},
     }

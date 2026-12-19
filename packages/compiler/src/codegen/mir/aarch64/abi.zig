@@ -298,7 +298,7 @@ test "cLayout: C alignment and padding, nested extern structs" {
 
     try testing.expectEqual(Hfa{ .count = 4, .single = true }, hfaOf(Type.structT(2), &ls).?);
     try testing.expect(hfaOf(Type.structT(3), &ls) == null);
-    try testing.expectEqual(CRet{ .regs = 1 }, Abi.cRet(apple, Type.structT(0), &ls));
+    try testing.expectEqual(@as(u8, 1), Abi.cRet(apple, Type.structT(0), &ls).eightbytes.count);
     try testing.expectEqual(CRet.sret, Abi.cRet(apple, Type.structT(4), &ls));
 }
 
@@ -562,7 +562,7 @@ test "aapcs64: HFAs in V-registers, a 16-byte pair in x registers or whole on th
     const fits = [_]Type{ pair_t, big_t, i, i, i, i, Type.structT(1), Type.structT(2) };
     var a = try planCallConv(gpa, standard, &fits, fits.len, big_t, &ls, el);
     defer a.deinit(gpa);
-    try testing.expectEqual(ParamLoc{ .gpr = .{ .first = 0, .count = 2 } }, a.locs[0]);
+    try testing.expectEqual(ParamLoc{ .eightbytes = .{ .count = 2, .regs = Abi.Eightbytes.integers(2).regs(0, 0) } }, a.locs[0]);
     try testing.expectEqual(ParamLoc{ .gpr_ptr = 2 }, a.locs[1]);
     try testing.expectEqual(ParamLoc{ .fpr_run = .{ .first = 0, .count = 4, .single = false } }, a.locs[6]);
     try testing.expectEqual(ParamLoc{ .fpr_run = .{ .first = 4, .count = 2, .single = true } }, a.locs[7]);
