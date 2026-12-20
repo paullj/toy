@@ -66,7 +66,13 @@
 //! `<dir>/<fixture path>` (with `-O0`/`-O1` under GC stress) and nothing runs; with
 //! `TOY_CORPUS_IN=<dir>` those binaries run and are judged, and nothing is built.
 //! `TOY_CORPUS_RESULTS=<file>` writes one line per run (exit code or signal, and a hash of
-//! stdout), so the runs of two targets can be compared line for line.
+//! stdout), so the runs of two targets can be compared line for line. `TOY_CORPUS_O1=1`
+//! also builds every `.expect` fixture at -O1, so such a run holds opt-check.sh's -O0
+//! against -O1 differential for each target.
+//!
+//! `TOY_CORPUS_HOST_ONLY=1` keeps only the fixtures with a `# host:` pin: the checks of
+//! the machine itself, which CI runs on each target's own runner, where the rest of the
+//! corpus runs cross-built.
 //!
 //! This file is its own test binary, `toy-corpus-test`. Run it under `zig build test`,
 //! or `zig build test-bin` then `./zig-out/bin/toy-corpus-test`. `TOY_CORPUS=<substr>`
@@ -385,6 +391,7 @@ fn checkFixture(
     }
 
     const pins = try parsePins(source);
+    if (!pins.keeps(host_only)) return null;
     if (pins.skips(Driver.default_target)) |why| {
         runner.note(io, "corpus: {s} skipped: {s}\n", .{ path, why });
         return null;
@@ -415,6 +422,12 @@ const Pins = struct {
         if (pin.os) |os| if (h.os != os) return "its # host: is not this machine's OS";
         if (!h.eql(target)) return "its # host: needs a build for this machine";
         return null;
+    }
+
+    /// Whether `TOY_CORPUS_HOST_ONLY` (`only_host`) keeps the fixture: only one that reads
+    /// the host is a check of it.
+    fn keeps(p: Pins, only_host: bool) bool {
+        return !only_host or p.host != null;
     }
 };
 
@@ -807,16 +820,18 @@ fn compileAndRun(
     try runner.writeExecutable(io, out_name, image);
     const abs = try Io.Dir.cwd().realPathFileAlloc(io, out_name, gpa);
     defer gpa.free(abs);
-    // The system verifier, where there is one, names a signing regression before the
-    // kernel refuses the exec.
-    if (target.objectFormat() == .macho and builtin.os.tag == .macos) {
-        var cs = try std.process.spawn(io, .{ .argv = &.{ "codesign", "-v", abs }, .stderr = .ignore });
-        if ((exitCode(try cs.wait(io)) orelse 1) != 0) {
-            return .{ .compile_error = try std.fmt.allocPrint(gpa, "codesign rejected {s}\n", .{out_name}) };
-        }
-    }
+    if (try signatureRejected(gpa, io, target, abs, out_name)) |r| return r;
     if (split == .out) return .skipped_exec;
     return .{ .ran = try runBinary(gpa, io, run_cfg.runner, abs, e, cwd) };
+}
+
+/// The system verifier, where there is one, names a signing regression before the kernel
+/// refuses the exec: of a binary built here, and of one built elsewhere to run here.
+fn signatureRejected(gpa: std.mem.Allocator, io: Io, target: toyc.Target, abs: []const u8, name: []const u8) !?RunResult {
+    if (target.objectFormat() != .macho or builtin.os.tag != .macos) return null;
+    var cs = try std.process.spawn(io, .{ .argv = &.{ "codesign", "-v", abs }, .stdout = .ignore, .stderr = .ignore });
+    if ((exitCode(try cs.wait(io)) orelse 1) == 0) return null;
+    return .{ .compile_error = try std.fmt.allocPrint(gpa, "codesign rejected {s}\n", .{name}) };
 }
 
 /// Whether binaries are built here and run elsewhere, or run here having been built
@@ -844,6 +859,7 @@ fn buildAndRun(gpa: std.mem.Allocator, io: Io, cache: Cache, entry: []const u8, 
         else => return err,
     };
     defer gpa.free(abs);
+    if (try signatureRejected(gpa, io, run_cfg.target, abs, bin)) |r| return r;
     return .{ .ran = try runBinary(gpa, io, run_cfg.runner, abs, e, cwd) };
 }
 
@@ -991,6 +1007,7 @@ fn checkExpectFixture(
     defer e.deinit(gpa);
     const pins = try parsePins(source);
     if (pins.target != null) return try std.fmt.allocPrint(gpa, "{s}: # target: is for .diagnostics fixtures; TOY_TEST_TARGET picks an .expect fixture's", .{entry});
+    if (!pins.keeps(host_only)) return null;
     if (pins.skips(run_cfg.target)) |why| {
         runner.note(io, "corpus: {s} skipped: {s}\n", .{ entry, why });
         return null;
@@ -1002,27 +1019,33 @@ fn checkExpectFixture(
         return null;
     }
 
-    if (!stress) {
-        var r = try buildAndRun(gpa, io, cache, entry, out_name, "", &e, cwd, .debug);
-        defer r.deinit(gpa);
-        if (results) |out| try record(gpa, out, entry, r);
-        return judge(gpa, entry, e, r);
-    }
-    if (e.gc_stress_skip) return null;
-    const levels = [_]struct { opt: toyc.Opt.Config, tag: []const u8 }{ .{ .opt = .O0, .tag = "-O0" }, .{ .opt = .O1, .tag = "-O1" } };
+    if (stress and e.gc_stress_skip) return null;
+    const levels: []const Level = if (stress) &stress_levels else if (with_o1) &plain_levels else plain_levels[0..1];
     for (levels) |lv| {
         // A distinct binary per build: macOS can kill a binary rewritten at the same path.
         const out = try std.fmt.allocPrint(gpa, "{s}{s}", .{ out_name, lv.tag });
         defer gpa.free(out);
-        var r = try buildAndRun(gpa, io, cache, entry, out, lv.tag, &e, cwd, .{ .name = .debug, .opt = lv.opt, .gc_stress = true });
+        var r = try buildAndRun(gpa, io, cache, entry, out, lv.tag, &e, cwd, lv.profile);
         defer r.deinit(gpa);
-        const name = try std.fmt.allocPrint(gpa, "{s} [gc-stress {s}]", .{ entry, lv.tag });
+        const name = if (lv.label.len == 0) try gpa.dupe(u8, entry) else try std.fmt.allocPrint(gpa, "{s} [{s}]", .{ entry, lv.label });
         defer gpa.free(name);
         if (results) |rs| try record(gpa, rs, name, r);
         if (try judge(gpa, name, e, r)) |msg| return msg;
     }
     return null;
 }
+
+/// One build of a fixture: its profile, the suffix of its binary, and the name its results
+/// and failures carry after the fixture's path (none for the plain build).
+const Level = struct { profile: Profile, tag: []const u8, label: []const u8 };
+const plain_levels = [_]Level{
+    .{ .profile = .debug, .tag = "", .label = "" },
+    .{ .profile = .{ .name = .debug, .opt = .O1 }, .tag = "-O1", .label = "-O1" },
+};
+const stress_levels = [_]Level{
+    .{ .profile = .{ .name = .debug, .opt = .O0, .gc_stress = true }, .tag = "-O0", .label = "gc-stress -O0" },
+    .{ .profile = .{ .name = .debug, .opt = .O1, .gc_stress = true }, .tag = "-O1", .label = "gc-stress -O1" },
+};
 
 fn nonEmptyEnv(name: []const u8) ?[]const u8 {
     const v = testing.environ.getPosix(name) orelse return null;
@@ -1031,6 +1054,10 @@ fn nonEmptyEnv(name: []const u8) ?[]const u8 {
 
 /// The GC stress mode, read once from `TOY_GC_STRESS` before the workers start.
 var stress = false;
+/// `TOY_CORPUS_O1`, read with `stress`.
+var with_o1 = false;
+/// `TOY_CORPUS_HOST_ONLY`, read with `stress`.
+var host_only = false;
 
 /// One fixture: its cwd-relative path (owned) and how its corpus checks it.
 const Fixture = struct { path: []const u8, mode: Mode };
@@ -1149,7 +1176,9 @@ fn runCorpus(gpa: std.mem.Allocator) !void {
 
     var picked: std.ArrayList(Fixture) = .empty;
     defer picked.deinit(gpa);
-    stress = if (testing.environ.getPosix("TOY_GC_STRESS")) |v| v.len != 0 else false;
+    stress = nonEmptyEnv("TOY_GC_STRESS") != null;
+    with_o1 = nonEmptyEnv("TOY_CORPUS_O1") != null;
+    host_only = nonEmptyEnv("TOY_CORPUS_HOST_ONLY") != null;
     run_cfg = try runner.Config.fromEnv(testing.environ, std.process.Environ.getPosix);
     split = if (nonEmptyEnv("TOY_CORPUS_OUT")) |d| .{ .out = d } else if (nonEmptyEnv("TOY_CORPUS_IN")) |d| .{ .in = d } else .none;
     if (split == .in) if (run_cfg.skipReason()) |why| {
@@ -1157,7 +1186,8 @@ fn runCorpus(gpa: std.mem.Allocator) !void {
         return error.CannotRun;
     };
     if (split == .none) if (run_cfg.skipReason()) |why| runner.note(io, "corpus: fixtures are checked, not built or run: {s}\n", .{why});
-    if (stress) std.debug.print("corpus: GC stress mode (--gc-stress at -O0 and -O1)\n", .{});
+    if (stress) std.debug.print("corpus: GC stress mode (--gc-stress at -O0 and -O1)\n", .{}) else if (with_o1) std.debug.print("corpus: each fixture also at -O1\n", .{});
+    if (host_only) runner.note(io, "corpus: TOY_CORPUS_HOST_ONLY: only the fixtures with a # host: pin\n", .{});
     const filter: ?[]const u8 = if (testing.environ.getPosix("TOY_CORPUS")) |sub| (if (sub.len == 0) null else sub) else null;
     for (all.items) |f| {
         if (filter == null or std.mem.indexOf(u8, f.path, filter.?) != null) try picked.append(gpa, f);
@@ -1578,6 +1608,8 @@ test "pins: # target: picks the check's target, # host: keeps a fixture to a bui
             if (!t.eql(h)) try testing.expect(any.skips(t) != null);
         }
     }
+    try testing.expect(none.keeps(false) and !none.keeps(true) and !cross.keeps(true));
+    try testing.expect(any.keeps(true) and mac.keeps(true));
     try testing.expectError(error.BadHostDirective, parsePins("# host: windows\n"));
     try testing.expectError(error.BadTargetDirective, parsePins("# target: sparc-linux\n"));
 }

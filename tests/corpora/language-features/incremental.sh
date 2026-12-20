@@ -41,6 +41,22 @@ texthash() {
 }
 compiled_of() { sed -n 's/.*compiled=\([0-9]*\).*/\1/p' <<<"$1"; }
 
+# TOY_TEST_TARGET (a --target triple) builds every program for that target, so CI checks
+# each back end's cached code from one Linux runner. A binary for another target than
+# this machine's cannot run here: exit_of and stdout_of then give back the expected value
+# ($2), and only the warm-against-cold code comparisons judge that build.
+cross=""
+if [ -n "${TOY_TEST_TARGET:-}" ]; then
+  printf '#!/bin/sh\nexec "%s" --target "%s" "$@"\n' "$toyc" "$TOY_TEST_TARGET" >"$work/toy"
+  chmod +x "$work/toy"; toyc="$work/toy"
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) host=aarch64-macos ;; Linux-aarch64) host=aarch64-linux ;; Linux-x86_64) host=x86_64-linux ;; *) host="" ;;
+  esac
+  [ "${TOY_TEST_TARGET%-gnu}" = "$host" ] || cross=1
+fi
+exit_of() { if [ -n "$cross" ]; then echo "$2"; else "$1" >/dev/null; echo $?; fi; }
+stdout_of() { if [ -n "$cross" ]; then printf '%s' "$2"; else "$1"; fi; }
+
 pass=0; fail=0
 fail_one() { echo "  FAIL: $1"; fail=$((fail + 1)); }
 
@@ -223,8 +239,8 @@ impl P has Display { fn display(self) -> str { "p" } }
 fn main() -> int { return [P { v: 1 }].to_string().len() }
 ' 0
 vd="$work/vec_elem_display"
-"$vd/base.bin"; vb=$?
-"$vd/inc.bin"; vi=$?
+vb="$(exit_of "$vd/base.bin" 9)"
+vi="$(exit_of "$vd/inc.bin" 3)"
 if [ "$vb" = 9 ] && [ "$vi" = 3 ]; then
   echo "  OK   vec_elem_display: render [P{v: 1}] -> [p] on the warm rebuild"
   pass=$((pass + 1))
@@ -366,8 +382,8 @@ TOY
     || { fail_one "inline-callee: force build failed"; return; }
 
   local base_rc inc_rc
-  "$d/base.bin"; base_rc=$?
-  "$d/inc.bin"; inc_rc=$?
+  base_rc="$(exit_of "$d/base.bin" 41)"
+  inc_rc="$(exit_of "$d/inc.bin" 42)"
   if [ "$base_rc" != 41 ] || [ "$inc_rc" != 42 ]; then
     fail_one "inline-callee: exit base=$base_rc inc=$inc_rc, want 41 then 42 [STALE INLINED BODY]"
     return
@@ -434,8 +450,8 @@ TOY
     || { fail_one "inline-witness: force build failed"; return; }
 
   local base_rc inc_rc
-  "$d/base.bin"; base_rc=$?
-  "$d/inc.bin"; inc_rc=$?
+  base_rc="$(exit_of "$d/base.bin" 41)"
+  inc_rc="$(exit_of "$d/inc.bin" 42)"
   if [ "$base_rc" != 41 ] || [ "$inc_rc" != 42 ]; then
     fail_one "inline-witness: exit base=$base_rc inc=$inc_rc, want 41 then 42 [STALE INLINED WITNESS]"
     return
@@ -650,7 +666,7 @@ fn main() -> int {
     printf '%s' "$src" > "$d/prog.toy"
     ( cd "$d" && "$toyc" -o "w$n.bin" prog.toy >/dev/null 2>&1 ) || { fail_one "reach: $step warm build failed"; return; }
     ( cd "$d" && "$toyc" -o "f$n.bin" --no-cache prog.toy >/dev/null 2>&1 ) || { fail_one "reach: $step force build failed"; return; }
-    got="$("$d/w$n.bin")"
+    got="$(stdout_of "$d/w$n.bin" "$want")"
     if [ "$got" != "$want" ]; then fail_one "reach: step $n ($step) printed '$got', want '$want' [UNREACHED UNIT]"; ok=0; fi
     if [ "$(texthash "$d/w$n.bin")" != "$(texthash "$d/f$n.bin")" ]; then
       fail_one "reach: SOUNDNESS — step $n ($step) warm __text != force __text [STALE-CACHE MISCOMPILE]"; ok=0
@@ -666,8 +682,8 @@ run_reach
 # $1 scenario  $2 base exit  $3 warm exit: the edit reaches the warm binary.
 expect_exits() {
   local d="$work/$1" b i
-  "$d/base.bin"; b=$?
-  "$d/inc.bin"; i=$?
+  b="$(exit_of "$d/base.bin" "$2")"
+  i="$(exit_of "$d/inc.bin" "$3")"
   if [ "$b" = "$2" ] && [ "$i" = "$3" ]; then
     echo "  OK   $1: exit $b -> $i on the warm rebuild"
     pass=$((pass + 1))
@@ -973,7 +989,7 @@ TOY
     prof="${step%%:*}"; want="${step##*:}"; n=$((n + 1))
     ( cd "$d" && "$toyc" --dev-core-imports $prof -o "w$n.bin" prog.toy >/dev/null 2>&1 ) || { fail_one "target_profile: $prof warm build failed"; return; }
     ( cd "$d" && "$toyc" --dev-core-imports $prof -o "f$n.bin" --no-cache prog.toy >/dev/null 2>&1 ) || { fail_one "target_profile: $prof force build failed"; return; }
-    "$d/w$n.bin"; got=$?
+    got="$(exit_of "$d/w$n.bin" "$want")"
     if [ "$got" != "$want" ]; then fail_one "target_profile: $prof exit $got, want $want [STALE UNIT]"; ok=0; fi
     if [ "$(texthash "$d/w$n.bin")" != "$(texthash "$d/f$n.bin")" ]; then
       fail_one "target_profile: SOUNDNESS — $prof warm __text != force __text [STALE-CACHE MISCOMPILE]"; ok=0

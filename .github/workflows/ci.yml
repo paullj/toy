@@ -10,18 +10,20 @@ concurrency:
   # The newest run deploys Pages too, so an older main run is safe to cancel.
   cancel-in-progress: true
 
-# The run matrix (#333): ubuntu-latest cross-builds every runnable corpus program, plain
-# and under GC stress, for each target toy emits into an artifact; the runner of each
-# target (macos-15 for aarch64-macos, ubuntu-24.04-arm for aarch64-linux, ubuntu-latest
-# for x86_64-linux) downloads and runs it; and one job compares every target's exit codes
-# and stdout line for line. A job that builds and runs toy programs itself (the full Zig
-# suite, the cache and opt gates, the differential fuzzer) runs on each of those runners
-# too, as toy also runs there. On Linux TOY_TEST_TARGET names the runner's target, so
-# every build passes --target, and the binaries run natively (tests/runner.zig).
-# Everything else runs on ubuntu-latest, which costs a tenth of a macOS runner and queues
-# faster: fmt and the release build, the front-end fuzzer, the bench script tests and the
-# docs site (its editors use the wasm language server, never a native toy).
-# Tools come from mise (pinned in mise.toml).
+# ubuntu-latest costs a tenth of a macOS runner and queues faster, so it does all the
+# work no other machine must do (#333, #464): the Zig suite, both fuzzers, the bench
+# script tests, the docs site, fmt, actionlint and the release build. It runs the cache
+# and opt gates once per target toy emits, building for each, and cross-builds the corpus,
+# plain (at -O0 and -O1) and under GC stress, for each target into an artifact. The runner
+# of each target (macos-15 for aarch64-macos, ubuntu-24.04-arm for aarch64-linux,
+# ubuntu-latest for x86_64-linux) downloads and runs it, and one job compares every
+# target's exit codes and stdout line for line. macos-15 and ubuntu-24.04-arm also run
+# `zig build test-host`: the unit tests, the integration tests, which build and run their
+# programs there and check them against the host's own tools (`toy run`, codesign, lldb,
+# the system linker and C library), and the corpus fixtures that read the host. On Linux
+# TOY_TEST_TARGET names the runner's target, so every build passes --target, and the
+# binaries run natively. Tools come from mise (pinned in mise.toml); the target runners
+# install only zig.
 jobs:
   # A push that only records bench history needs the site rebuilt, not the Zig suite.
   changes:
@@ -62,21 +64,10 @@ jobs:
   test:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Zig tests (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Unset, the tests build for the host as a user does.
-          - os: macos-15
-            target: ""
-          - os: ubuntu-24.04-arm
-            target: aarch64-linux
-          - os: ubuntu-latest
-            target: x86_64-linux
-    runs-on: ${{ matrix.os }}
+    name: Zig tests
+    runs-on: ubuntu-latest
     env:
-      TOY_TEST_TARGET: ${{ matrix.target }}
+      TOY_TEST_TARGET: x86_64-linux
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -91,16 +82,20 @@ jobs:
       - name: Tests
         run: zig build test --summary all
 
+  # Compile-only for the targets this machine cannot run: the warm-against-cold code
+  # comparisons and each opt pass's win. Their binaries' -O0 against -O1 runs are the
+  # corpus runs (built at -O0 and -O1 there).
   gates:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Cache and opt gates (${{ matrix.os }})
+    name: Cache and opt gates (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        # Runs built binaries, each runner its own: the scripts build for the host.
-        os: [macos-15, ubuntu-24.04-arm, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        target: [aarch64-macos, aarch64-linux, x86_64-linux]
+    runs-on: ubuntu-latest
+    env:
+      TOY_TEST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -110,10 +105,11 @@ jobs:
           key: zig-cache-gates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
           restore-keys: zig-cache-gates-${{ runner.os }}-${{ runner.arch }}-
       # Edit scenarios across separate toy runs sharing one on-disk cache: a warm rebuild
-      # must match a cold build's __text and recompile less than a full build.
+      # must match a cold build's code and recompile less than a full build.
       - name: Incremental cache soundness
         run: bash tests/corpora/language-features/incremental.sh
-      # -O0 against -O1 over the corpus (exit code and stdout), and each opt pass's win.
+      # -O0 against -O1 over the corpus (exit code and stdout) where the binaries run, and
+      # each opt pass's win.
       - name: Opt-level differential
         run: bash bench/opt-check.sh
 
@@ -153,9 +149,10 @@ jobs:
           restore-keys: zig-cache-corpus-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the corpus harness
         run: zig build corpus-bin
-      # Builds and checks every fixture, writes each runnable one's binary and runs none.
+      # Builds and checks every fixture at -O0 and -O1, writes each runnable one's binaries
+      # and runs none.
       - name: Cross-build the corpus
-        run: TOY_CORPUS_OUT=corpus ./zig-out/bin/toy-corpus-test
+        run: TOY_CORPUS_O1=1 TOY_CORPUS_OUT=corpus ./zig-out/bin/toy-corpus-test
       # The GC stress corpus is slow, so a PR builds it only when it touches what roots,
       # layouts or the collector come from (see the changes job).
       - name: Cross-build the GC stress corpus
@@ -189,6 +186,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
+        with:
+          install_args: zig
       - uses: actions/cache@v6
         with:
           path: .zig-cache
@@ -203,8 +202,9 @@ jobs:
       # libraries built here.
       - name: Build the corpus harness
         run: zig build corpus-bin
+      # On macOS each binary must also pass codesign -v.
       - name: Run the corpus
-        run: TOY_CORPUS_IN=corpus TOY_CORPUS_RESULTS=results.txt ./zig-out/bin/toy-corpus-test
+        run: TOY_CORPUS_O1=1 TOY_CORPUS_IN=corpus TOY_CORPUS_RESULTS=results.txt ./zig-out/bin/toy-corpus-test
       - name: Run the GC stress corpus
         if: needs.changes.outputs.gc == 'true'
         run: TOY_GC_STRESS=1 TOY_CORPUS_IN=corpus-gc TOY_CORPUS_RESULTS=results-gc.txt ./zig-out/bin/toy-corpus-test
@@ -233,48 +233,47 @@ jobs:
             done
           done
 
-  fuzz-frontend:
+  # What a target's own machine runs besides the cross-built corpus.
+  host:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Front-end fuzz
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v4
-      - uses: actions/cache@v6
-        with:
-          path: .zig-cache
-          key: zig-cache-fuzz-frontend-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
-          restore-keys: zig-cache-fuzz-frontend-${{ runner.os }}-${{ runner.arch }}-
-      # Seeded + bounded (FUZZ_SEED / FUZZ_ITERS), so the run terminates in seconds and
-      # reproducibly. Forced to Debug by build.zig so the parser invariants fire. The
-      # differential phase builds and runs programs, so the fuzz job runs it.
-      - name: Front-end fuzzer
-        run: zig build fuzz
-        env:
-          FUZZ_SEED: "1"
-          FUZZ_ITERS: "5000"
-          FUZZ_DIFF_ITERS: "0"
-
-  fuzz:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    name: Differential fuzz (${{ matrix.os }})
+    name: Host checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # Runs built binaries: one runner per target toy emits.
         include:
           # Unset, the tests build for the host as a user does.
           - os: macos-15
             target: ""
           - os: ubuntu-24.04-arm
             target: aarch64-linux
-          - os: ubuntu-latest
-            target: x86_64-linux
     runs-on: ${{ matrix.os }}
     env:
       TOY_TEST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: zig
+      - uses: actions/cache@v6
+        with:
+          path: .zig-cache
+          key: zig-cache-host-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
+          restore-keys: zig-cache-host-${{ runner.os }}-${{ runner.arch }}-
+      # The unit tests, the integration tests (built and run here, and checked against
+      # `toy run`, codesign, lldb and DWARF, the system linker, the system C library and
+      # macOS's shared library cache), and the `# host:` corpus fixtures.
+      - name: Host checks
+        run: zig build test-host --summary all
+
+  # The differential fuzzer builds and runs on this one native Linux runner (#333).
+  fuzz:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Fuzz
+    runs-on: ubuntu-latest
+    env:
+      TOY_TEST_TARGET: x86_64-linux
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -283,20 +282,22 @@ jobs:
           path: .zig-cache
           key: zig-cache-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'packages/**/*.zig', 'packages/lib/**/*.toy') }}
           restore-keys: zig-cache-fuzz-${{ runner.os }}-${{ runner.arch }}-
-      # Each generated program built at every level, with and without GC stress, must
-      # agree in exit code and stdout. Seeded + bounded (FUZZ_SEED / FUZZ_DIFF_ITERS); the
-      # front-end phase runs in fuzz-frontend.
-      - name: Differential fuzzer
+      # Seeded + bounded (FUZZ_SEED / FUZZ_ITERS / FUZZ_DIFF_ITERS), so the run terminates,
+      # and reproducibly. Forced to Debug by build.zig so the parser invariants fire. The
+      # front-end phase feeds mutated and generated programs through the front end; the
+      # differential phase builds each generated program at every level, with and without
+      # GC stress, and they must agree in exit code and stdout.
+      - name: Fuzzer
         run: zig build fuzz
         env:
           FUZZ_SEED: "1"
-          FUZZ_ITERS: "0"
+          FUZZ_ITERS: "5000"
           FUZZ_DIFF_ITERS: "200"
 
   lint:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: fmt + release build
+    name: fmt + actionlint + release build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -308,6 +309,9 @@ jobs:
           restore-keys: zig-cache-lint-${{ runner.os }}-${{ runner.arch }}-
       - name: Format check
         run: zig fmt --check packages build.zig build.zig.zon
+      # Runs shellcheck over every run: script too.
+      - name: Workflow lint
+        run: actionlint
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
 
@@ -354,7 +358,7 @@ jobs:
     # Skipped Zig jobs (a history-only push) must not block the deploy; failed ones must.
     # A cancelled site job counts as neither, but leaves no Pages artifact to deploy.
     if: ${{ !cancelled() && !failure() && needs.site.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [changes, test, gates, bench-scripts, corpus-build, corpus-run, corpus-compare, fuzz-frontend, fuzz, lint, site]
+    needs: [changes, test, gates, bench-scripts, corpus-build, corpus-run, corpus-compare, host, fuzz, lint, site]
     runs-on: ubuntu-latest
     permissions:
       actions: read
