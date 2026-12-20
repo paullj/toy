@@ -224,6 +224,19 @@ pub fn build(b: *std.Build) void {
     corpus_bin_step.dependOn(&install_corpus.step);
     for (test_lib_installs.items) |st| corpus_bin_step.dependOn(st);
 
+    // What CI runs on each target's own runner besides the cross-built corpus: the unit
+    // tests, the integration tests (which build and run their programs here, and check them
+    // against the host's codesign, lldb, linker and C library), and the corpus fixtures that
+    // read the host. The cli and lsp tests run in-process, so the main Linux runner covers
+    // them.
+    const test_host_step = b.step("test-host", "Run the unit and integration tests, and the corpus fixtures with a # host: pin");
+    test_host_step.dependOn(&run_mod_tests.step);
+    test_host_step.dependOn(&run_integration.step);
+    const run_corpus_host = b.addRunArtifact(corpus_tests);
+    run_corpus_host.setEnvironmentVariable("TOY_CORPUS_HOST_ONLY", "1");
+    for (test_lib_installs.items) |st| run_corpus_host.step.dependOn(st);
+    test_host_step.dependOn(&run_corpus_host.step);
+
     // The language-server tests (transport framing, document store, diagnostic mapping,
     // and the in-process end-to-end JSON-RPC gate) live in the lsp module; give them their
     // own artifact wired into both `test` and `test-bin`. The e2e/mapping tests read the

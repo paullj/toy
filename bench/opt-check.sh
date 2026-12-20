@@ -10,7 +10,7 @@
 #       compile-error files must be rejected at BOTH opt levels.
 #
 #   (a) DUAL METRIC DROP on opt/*.toy: parse --opt-stats; assert BOTH
-#       ir_instrs (before->after) AND emitted aarch64 instrs (text.len/4) drop at
+#       ir_instrs (before->after) AND emitted machine instrs drop at
 #       -O1 vs -O0. Smaller IR alone is insufficient -- the fold must survive to
 #       machine code. >=1 bench drops for EACH metric (in fact all of them do).
 #
@@ -67,6 +67,20 @@ else limit() { shift; "$@"; }; fi
 fails=0
 fail() { echo "  FAIL: $*"; fails=$((fails + 1)); }
 
+# TOY_TEST_TARGET (a --target triple) builds for that target, so CI checks each back
+# end's emitted code from one Linux runner. A binary for another target than this
+# machine's cannot run here, so (b) is left to the corpus, whose cross-run builds every
+# fixture at -O0 and -O1 on each target's own runner (TOY_CORPUS_O1).
+cross=""
+if [ -n "${TOY_TEST_TARGET:-}" ]; then
+  printf '#!/bin/sh\nexec "%s" --target "%s" "$@"\n' "$toyc" "$TOY_TEST_TARGET" >"$work/toy"
+  chmod +x "$work/toy"; toyc="$work/toy"
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) host=aarch64-macos ;; Linux-aarch64) host=aarch64-linux ;; Linux-x86_64) host=x86_64-linux ;; *) host="" ;;
+  esac
+  [ "${TOY_TEST_TARGET%-gnu}" = "$host" ] || cross=1
+fi
+
 # emitted_instrs printed by --opt-stats (works at every opt level incl -O0).
 stat_field() { # <statsblock> <fieldname>  -> value (e.g. emitted_instrs, folded, ...)
   sed -nE "s/.*[[:space:]]$2=([0-9]+).*/\1/p" <<<"$1" | head -1
@@ -75,7 +89,8 @@ stat_field() { # <statsblock> <fieldname>  -> value (e.g. emitted_instrs, folded
 # ---------------------------------------------------------------------------
 echo "=== (b) FULL-CORPUS DIFFERENTIAL  opt-ON == opt-OFF (== #expect oracle) ==="
 corpus_pass=0; corpus_fail=0
-while IFS= read -r src; do
+[ -n "$cross" ] && echo "  skipped: $TOY_TEST_TARGET binaries do not run on this machine"
+while [ -z "$cross" ] && IFS= read -r src; do
   rel="${src#"$root"/}"
   directives="$(grep -E '^# expect:' "$src" | sed -E 's/^# expect:[[:space:]]*//')"
   if [ -z "$directives" ]; then fail "$rel: no # expect: directive"; corpus_fail=$((corpus_fail+1)); continue; fi
@@ -230,7 +245,8 @@ printf "  %-20s %-8s %-10s %-12s %-12s %s\n" "dead_compare" "dce*" "dced=$dval" 
 echo
 echo "==========================================================="
 if [ "$fails" -eq 0 ]; then
-  echo "ALL CHECKS PASS: differential (O0==O1==#expect), dual-metric drop, per-pass contribution."
+  if [ -n "$cross" ]; then echo "ALL CHECKS PASS for $TOY_TEST_TARGET: dual-metric drop, per-pass contribution (differential left to the corpus)."
+  else echo "ALL CHECKS PASS: differential (O0==O1==#expect), dual-metric drop, per-pass contribution."; fi
   exit 0
 else
   echo "$fails CHECK(S) FAILED"

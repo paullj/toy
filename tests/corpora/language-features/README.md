@@ -93,7 +93,12 @@ linux/arm64 ./prog` runs one binary the same way. `TOY_CORPUS_OUT=<dir>` builds 
 runnable fixture into `<dir>` and runs nothing; `TOY_CORPUS_IN=<dir>` runs those binaries
 on another machine, as CI does: it cross-builds the corpus on `ubuntu-latest` and runs it
 on `macos-15` (`aarch64-macos`), `ubuntu-24.04-arm` (`aarch64-linux`) and
-`ubuntu-latest` (`x86_64-linux`).
+`ubuntu-latest` (`x86_64-linux`). `TOY_CORPUS_O1=1` also builds each `# expect:`
+fixture at `-O1`, so a cross-run checks `-O0` against `-O1` on each target.
+`TOY_CORPUS_HOST_ONLY=1` keeps only the fixtures with a `# host:` pin; `zig build
+test-host` runs them, with the unit and integration tests, on each target's own CI
+runner. `incremental.sh` and `bench/opt-check.sh` also take `TOY_TEST_TARGET`: for a
+target this machine cannot run they compare the emitted code only.
 
 A program whose run depends on what an arch translator does not give it opts out of
 runs through one (a `docker:` runner of another arch than the host's, which OrbStack

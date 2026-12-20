@@ -10,6 +10,9 @@ pnpm = "12.6"
 # build; aqua's hyperfine is the x86_64 one, which needs Rosetta.
 "github:sharkdp/hyperfine" = "2.0.0"
 jq = "1.8.2"
+# CI's lint job checks the workflows; actionlint runs shellcheck over their scripts.
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
 
 # `<verb>:<mode>`: <verb> is the toy subcommand (build = compile; run = compile +
 # execute), <mode> is the toolchain used to build the toy compiler itself. Pass the
