@@ -2,8 +2,11 @@ name: Release
 
 # Started by hand (`mise run release vX.Y.Z`). Builds toy for every target on one Linux
 # runner, installs each archive on its own target's runner through install.sh, then
-# publishes a draft release for the user to review and publish (#471).
+# publishes a draft release for the user to review and publish (#471). Publishing it
+# starts this workflow again, to redeploy the site.
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -22,7 +25,23 @@ env:
   TAG: ${{ inputs.tag }}
 
 jobs:
+  # The site lists the releases. A release event's ref is its tag, which the github-pages
+  # environment refuses, so CI is started on main instead. GITHUB_TOKEN may start a
+  # workflow_dispatch run, though no other event it causes starts one.
+  site:
+    if: github.event_name == 'release'
+    name: Redeploy the site
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run ci.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
   build:
+    if: github.event_name == 'workflow_dispatch'
     name: Build
     runs-on: ubuntu-latest
     steps:

@@ -10,6 +10,8 @@
 	import icon from '$lib/images/icon.webp';
 	import squid from '$lib/images/squid-07-standing.webp';
 
+	let { data } = $props();
+
 	const nav = [
 		{ id: 'introduction', label: 'Introduction' },
 		{ id: 'features', label: 'Features' },
@@ -313,7 +315,7 @@ fn main() -> int {
 						It aims to be ergonomic and performant but the main goal is for me to learn about language
 						design and compiler development.
 					</p>
-					<Install />
+					<Install releases={data.releases} />
 				</div>
 			</section>
 
