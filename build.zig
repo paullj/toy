@@ -8,7 +8,11 @@ pub fn build(b: *std.Build) void {
     // compiler source tree at build time means every source file counts toward the
     // stamp automatically — no hand-maintained list to forget to update.
     const options = b.addOptions();
-    options.addOption([]const u8, "semver", "0.0.0");
+    const version = b.option([]const u8, "version", "Version `toy --version` reports (default: build.zig.zon's)") orelse @import("build.zig.zon").version;
+    // The version names the .toy/<stamp>/ cache directory, so it must stay a path segment.
+    _ = std.SemanticVersion.parse(version) catch std.process.fatal("-Dversion={s} is not a semantic version", .{version});
+    options.addOption([]const u8, "semver", version);
+    const strip = b.option(bool, "strip", "Strip debug info from toy (default: the optimize mode's)");
     options.addOption(u64, "source_digest", sourceDigest(b));
     // DEV-only pipeline inspection. When true, the CLI registers `--emit
     // lex|parse|ir` (front-end dump modes). Defaults to on in Debug (so the default
@@ -57,6 +61,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("packages/cli/src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "toy_compiler", .module = mod },
                 .{ .name = "lsp", .module = lsp_mod },

@@ -312,6 +312,9 @@ jobs:
       # Runs shellcheck over every run: script too.
       - name: Workflow lint
         run: actionlint
+      # The script the site serves at /install.sh, against a fake release on disk.
+      - name: Install script
+        run: shellcheck packages/site/static/install.sh tests/install-test.sh && bash tests/install-test.sh
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
 

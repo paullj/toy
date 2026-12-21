@@ -1,0 +1,109 @@
+name: Release
+
+# Started by hand (`mise run release vX.Y.Z`). Builds toy for every target on one Linux
+# runner, installs each archive on its own target's runner through install.sh, then
+# publishes a draft release for the user to review and publish (#471).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, vX.Y.Z; must match build.zig.zon's version"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: zig
+      # The tag names the version build.zig.zon declares, so a release is a commit that
+      # bumped it.
+      - name: Check the tag
+        run: |
+          printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::tag must be vX.Y.Z, got $TAG"; exit 1; }
+          version=$(sed -n 's/^ *\.version = "\(.*\)",.*/\1/p' build.zig.zon)
+          [ "v$version" = "$TAG" ] || { echo "::error::tag $TAG does not match build.zig.zon version $version"; exit 1; }
+      # ReleaseSafe measured 18-87% slower than ReleaseFast on the compiler benchmark (#471).
+      # Stripped: debug info makes the Linux binaries six times larger (29 MB, not 5 MB).
+      - name: Build
+        run: |
+          mkdir dist
+          for target in aarch64-macos aarch64-linux x86_64-linux; do
+            zig build -Doptimize=ReleaseFast -Dtarget="$target" -Dversion="${TAG#v}" -Dstrip=true -p "out/$target"
+            name="toy-$TAG-$target"
+            mkdir "dist/$name"
+            cp "out/$target/bin/toy" README.md "dist/$name/"
+            tar -czf "dist/$name.tar.gz" -C dist "$name"
+            rm -r "dist/${name:?}"
+          done
+          cd dist && sha256sum toy-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/
+          retention-days: 7
+
+  smoke:
+    needs: build
+    name: Smoke (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-macos
+            os: macos-15
+          - target: aarch64-linux
+            os: ubuntu-24.04-arm
+          - target: x86_64-linux
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # Laid out as releases/download/<tag>/, so install.sh reads it as it would GitHub.
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: releases/download/${{ inputs.tag }}
+      - name: Install
+        run: sh packages/site/static/install.sh "$TAG"
+        env:
+          TOY_INSTALL_BASE_URL: file://${{ github.workspace }}/releases
+          TOY_INSTALL_DIR: ${{ runner.temp }}/bin
+      - name: Run
+        working-directory: ${{ runner.temp }}
+        run: |
+          [ "$(bin/toy --version)" = "toy ${TAG#v}" ]
+          printf 'import std/io\nfn main() {\n    io.print("hello\\n")\n}\n' > hello.toy
+          bin/toy build -o hello hello.toy
+          [ "$(./hello)" = hello ]
+
+  publish:
+    needs: smoke
+    name: Publish draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - name: Create the draft release
+        run: gh release create "$TAG" --draft --generate-notes --title "$TAG" --target "$GITHUB_SHA" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
