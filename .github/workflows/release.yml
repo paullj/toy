@@ -1,9 +1,9 @@
 name: Release
 
-# Started by hand (`mise run release vX.Y.Z`). Builds toy for every target on one Linux
-# runner, installs each archive on its own target's runner through install.sh, then
-# publishes a draft release for the user to review and publish (#471). Publishing it
-# starts this workflow again, to redeploy the site.
+# Started by hand: `mise run release:prepare X.Y.Z`, commit, then `mise run release vX.Y.Z`.
+# Builds toy for every target on one Linux runner, installs each archive on its own
+# target's runner through install.sh, then publishes a draft release for the user to
+# review and publish (#471). Publishing it starts this workflow again, to redeploy the site.
 on:
   release:
     types: [published]
@@ -56,6 +56,8 @@ jobs:
           printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::tag must be vX.Y.Z, got $TAG"; exit 1; }
           version=$(sed -n 's/^ *\.version = "\(.*\)",.*/\1/p' build.zig.zon)
           [ "v$version" = "$TAG" ] || { echo "::error::tag $TAG does not match build.zig.zon version $version"; exit 1; }
+      - name: Check the release notes
+        run: .github/scripts/release-notes.sh "$TAG"
       # ReleaseSafe measured 18-87% slower than ReleaseFast on the compiler benchmark (#471).
       # Stripped: debug info makes the Linux binaries six times larger (29 MB, not 5 MB).
       - name: Build
@@ -117,12 +119,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/scripts
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           name: release
           path: dist
+      # The notes are the tag's CHANGELOG.md section, which git-cliff writes from the
+      # conventional commits (mise run release:prepare).
       - name: Create the draft release
-        run: gh release create "$TAG" --draft --generate-notes --title "$TAG" --target "$GITHUB_SHA" dist/*
+        run: |
+          .github/scripts/release-notes.sh "$TAG" > notes.md
+          gh release create "$TAG" --draft --notes-file notes.md --title "$TAG" --target "$GITHUB_SHA" dist/*
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
