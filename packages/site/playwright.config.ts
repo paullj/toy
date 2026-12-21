@@ -12,8 +12,13 @@ export default defineConfig({
 		command: 'pnpm build && exec vite preview --host 127.0.0.1 --port 4173 --strictPort',
 		url,
 		timeout: 120_000,
-		// The benchmarks page is built from fixtures, not the real (possibly empty) results.
-		env: { BENCH_HISTORY: 'e2e/fixtures/history.jsonl', BENCH_PEERS: 'e2e/fixtures/peers.json' }
+		// The benchmarks page and the install box are built from fixtures, not the real
+		// (possibly empty) results and GitHub's release list.
+		env: {
+			BENCH_HISTORY: 'e2e/fixtures/history.jsonl',
+			BENCH_PEERS: 'e2e/fixtures/peers.json',
+			TOY_RELEASES: 'e2e/fixtures/releases.json'
+		}
 	},
 	use: { baseURL: url }
 });

@@ -10,6 +10,26 @@ toy builds programs for three targets:
 
 toy does not build for Windows or wasm32 yet, and it does not build for Intel Macs.
 
+## Installing
+
+Each [release](https://github.com/paullj/toy/releases) has a prebuilt `toy` for each of
+the three targets. The install script picks the one for the machine it runs on:
+
+```sh
+curl -fsSL https://paullj.github.io/toy/install.sh | sh                # latest release
+curl -fsSL https://paullj.github.io/toy/install.sh | sh -s -- v0.1.0   # a given release
+```
+
+It checks the download against the release's `SHA256SUMS` and stops if they differ, then
+installs `toy` to `~/.local/bin`. `TOY_INSTALL_DIR` picks another directory:
+
+```sh
+curl -fsSL https://paullj.github.io/toy/install.sh | TOY_INSTALL_DIR="$HOME/bin" sh
+```
+
+On any other machine, build toy from source with [Zig 0.16](https://ziglang.org/download/):
+`zig build -Doptimize=ReleaseFast` in a clone of the repository puts it in `zig-out/bin`.
+
 ## Choosing a target
 
 `--target` picks the target. `toy build`, `toy run`, `toy check` and a bare `toy <file>`
