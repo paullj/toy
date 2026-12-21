@@ -15,7 +15,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 
-/// Human-facing version. Bump on releases; combined with `source_digest` it
+/// Human-facing version: build.zig.zon's, or -Dversion. Combined with `source_digest` it
 /// forms the cache stamp.
 pub const semver = build_options.semver;
 

@@ -103,6 +103,17 @@ description = "Run a Linux binary in Docker: <platform> [-C dir] [-s KiB] [-e K=
 dir = "{{cwd}}"
 run = "bash {{config_root}}/tests/run-docker.sh"
 
+# Starts the release workflow on GitHub for the pushed main: `mise run release v0.1.0`.
+# It ends in a draft release for review; the tag must match build.zig.zon's version.
+[tasks.release]
+description = "Build, smoke test and draft a GitHub release: <tag>"
+usage = 'arg "<tag>" help="vX.Y.Z"'
+run = 'gh workflow run release.yml --ref main -f tag="$usage_tag"'
+
+[tasks."test:install"]
+description = "Run install.sh against a fake release on disk"
+run = "bash tests/install-test.sh"
+
 # Zig never prunes .zig-cache, and every compiler change builds fresh objects into it,
 # so it grows by tens of GB in a few days of work. The next build rebuilds what it needs.
 [tasks."clean:cache"]
